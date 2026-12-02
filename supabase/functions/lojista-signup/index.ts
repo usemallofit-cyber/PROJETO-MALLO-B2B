@@ -109,6 +109,20 @@ Deno.serve(async (req: Request) => {
     if (!b.aceiteDados) erros.push("concordar com o uso dos dados para análise do cadastro");
     if (erros.length) return json({ error: "Confira: " + erros.join(", ") + "." }, origin, 400);
 
+    // CNPJ: confere na Receita (BrasilAPI) se existe e está ATIVO.
+    // Se a consulta estiver fora do ar, segue só com a validação dos dígitos.
+    if (tipo === "PJ") {
+      try {
+        const r = await fetch(`https://brasilapi.com.br/api/cnpj/v1/${doc}`, { signal: AbortSignal.timeout(6000) });
+        if (r.status === 404) return json({ error: "Este CNPJ não foi encontrado na Receita Federal. Confira os números." }, origin, 400);
+        if (r.ok) {
+          const d = await r.json();
+          const sit = String(d?.descricao_situacao_cadastral || "").toUpperCase();
+          if (sit && sit !== "ATIVA") return json({ error: `Este CNPJ não está ativo na Receita (situação: ${sit}). Fale com a gente no WhatsApp.` }, origin, 400);
+        }
+      } catch { /* consulta indisponível */ }
+    }
+
     // CPF/CNPJ já com login de lojista?
     const campoDoc = tipo === "PJ" ? "cnpj" : "cpf";
     const { data: existentes } = await admin.from("clients").select("id, cnpj, cpf, rep_username");

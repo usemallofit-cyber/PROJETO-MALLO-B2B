@@ -2077,7 +2077,52 @@ function SignupScreen({ whatsapp, onEntrar, onBack }) {
   const [captchaToken, setCaptchaToken] = useState("");
   const captchaRef = useRef(null);
   const widgetIdRef = useRef(null);
+  const [cepStatus, setCepStatus] = useState(""); // "", "buscando", "ok", "nao-encontrado"
+  const [cnpjInfo, setCnpjInfo] = useState(null); // { status, situacao, razao }
   const set = (k) => (e) => setF((x) => ({ ...x, [k]: e.target.type === "checkbox" ? e.target.checked : e.target.value }));
+  const docDigits = f.documento.replace(/\D/g, "");
+  const docOk = f.tipo === "PJ" ? cnpjValidoFront(docDigits) : cpfValidoFront(docDigits);
+  const docCompleto = docDigits.length === (f.tipo === "PJ" ? 14 : 11);
+  const cnpjInativo = f.tipo === "PJ" && cnpjInfo?.status === "ok" && cnpjInfo.situacao && cnpjInfo.situacao.toUpperCase() !== "ATIVA";
+
+  // Busca o endereço assim que o CEP tem 8 números
+  useEffect(() => {
+    const cep = f.cep.replace(/\D/g, "");
+    if (cep.length !== 8) { setCepStatus(""); return; }
+    buscarCep(cep);
+  }, [f.cep]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // CNPJ válido: consulta a Receita (BrasilAPI) e preenche razão social, nome e endereço
+  useEffect(() => {
+    if (f.tipo !== "PJ" || !cnpjValidoFront(docDigits)) { setCnpjInfo(null); return; }
+    let vivo = true;
+    setCnpjInfo({ status: "buscando" });
+    fetch(`https://brasilapi.com.br/api/cnpj/v1/${docDigits}`)
+      .then(async (r) => {
+        if (!vivo) return;
+        if (r.status === 404) { setCnpjInfo({ status: "nao-encontrado" }); return; }
+        if (!r.ok) { setCnpjInfo({ status: "indisponivel" }); return; }
+        const d = await r.json();
+        if (!vivo) return;
+        const razao = d.razao_social || "";
+        const tipoLog = d.descricao_tipo_de_logradouro ? d.descricao_tipo_de_logradouro + " " : "";
+        setCnpjInfo({ status: "ok", situacao: d.descricao_situacao_cadastral || "", razao });
+        setF((x) => ({
+          ...x,
+          razaoSocial: x.razaoSocial || razao,
+          nomeLoja: x.nomeLoja || d.nome_fantasia || razao,
+          cep: x.cep || String(d.cep || "").replace(/\D/g, ""),
+          logradouro: x.logradouro || (d.logradouro ? tipoLog + d.logradouro : ""),
+          numero: x.numero || d.numero || "",
+          complemento: x.complemento || d.complemento || "",
+          bairro: x.bairro || d.bairro || "",
+          cidade: x.cidade || d.municipio || "",
+          uf: x.uf || d.uf || "",
+        }));
+      })
+      .catch(() => { if (vivo) setCnpjInfo({ status: "indisponivel" }); });
+    return () => { vivo = false; };
+  }, [f.tipo, docDigits]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     let cancelled = false;
@@ -2097,17 +2142,22 @@ function SignupScreen({ whatsapp, onEntrar, onBack }) {
   async function buscarCep(valor) {
     const cep = String(valor || "").replace(/\D/g, "");
     if (cep.length !== 8) return;
+    setCepStatus("buscando");
     try {
       const r = await fetch(`https://viacep.com.br/ws/${cep}/json/`);
       const d = await r.json();
-      if (!d?.erro) setF((x) => ({ ...x, logradouro: x.logradouro || d.logradouro || "", bairro: x.bairro || d.bairro || "", cidade: d.localidade || x.cidade, uf: d.uf || x.uf }));
-    } catch { /* sem CEP automático: a pessoa digita */ }
+      if (d?.erro) { setCepStatus("nao-encontrado"); return; }
+      setF((x) => ({ ...x, logradouro: d.logradouro || x.logradouro, bairro: d.bairro || x.bairro, cidade: d.localidade || x.cidade, uf: d.uf || x.uf }));
+      setCepStatus("ok");
+    } catch { setCepStatus(""); /* sem CEP automático: a pessoa digita */ }
   }
 
   async function enviar() {
     setErro("");
     const doc = f.documento.replace(/\D/g, "");
     if (f.tipo === "PJ" ? !cnpjValidoFront(doc) : !cpfValidoFront(doc)) { setErro(f.tipo === "PJ" ? "Confira o CNPJ." : "Confira o CPF."); return; }
+    if (f.tipo === "PJ" && cnpjInfo?.status === "nao-encontrado") { setErro("Este CNPJ não foi encontrado na Receita Federal. Confira os números."); return; }
+    if (cnpjInativo) { setErro(`Este CNPJ não está ativo na Receita (situação: ${cnpjInfo.situacao}). Fale com a gente no WhatsApp.`); return; }
     if (f.senha.length < 8) { setErro("A senha precisa ter pelo menos 8 caracteres."); return; }
     if (f.senha !== f.senha2) { setErro("As senhas não são iguais."); return; }
     if (!f.aceiteDados) { setErro("Para continuar, marque que concorda com o uso dos dados para análise do cadastro."); return; }
@@ -2164,7 +2214,14 @@ function SignupScreen({ whatsapp, onEntrar, onBack }) {
                 <option value="PF">Pessoa física — revendedora (CPF)</option>
               </select>
               <div style={row}>
-                <div><FieldLabel>{f.tipo === "PJ" ? "CNPJ" : "CPF"}</FieldLabel><input value={f.documento} onChange={set("documento")} inputMode="numeric" style={inputStyle} placeholder={f.tipo === "PJ" ? "00.000.000/0000-00" : "000.000.000-00"} /></div>
+                <div><FieldLabel>{f.tipo === "PJ" ? "CNPJ" : "CPF"}</FieldLabel><input value={f.documento} onChange={set("documento")} inputMode="numeric" style={{ ...inputStyle, borderColor: docCompleto ? (docOk && !cnpjInativo && cnpjInfo?.status !== "nao-encontrado" ? TOKENS.ok : "#A5453F") : TOKENS.line }} placeholder={f.tipo === "PJ" ? "00.000.000/0000-00" : "000.000.000-00"} />
+                  {docCompleto && !docOk && <div style={{ fontSize: 11.5, color: "#A5453F", marginTop: 4 }}>{f.tipo === "PJ" ? "CNPJ" : "CPF"} inválido — confira os números.</div>}
+                  {f.tipo === "PF" && docCompleto && docOk && <div style={{ fontSize: 11.5, color: TOKENS.ok, marginTop: 4 }}>CPF válido ✓</div>}
+                  {f.tipo === "PJ" && cnpjInfo?.status === "buscando" && <div style={{ fontSize: 11.5, color: TOKENS.graphite, marginTop: 4 }}>Consultando a Receita Federal…</div>}
+                  {f.tipo === "PJ" && cnpjInfo?.status === "ok" && !cnpjInativo && <div style={{ fontSize: 11.5, color: TOKENS.ok, marginTop: 4 }}>CNPJ ativo ✓ {cnpjInfo.razao ? `— ${cnpjInfo.razao}` : ""}</div>}
+                  {cnpjInativo && <div style={{ fontSize: 11.5, color: "#A5453F", marginTop: 4 }}>CNPJ com situação "{cnpjInfo.situacao}" na Receita.</div>}
+                  {f.tipo === "PJ" && cnpjInfo?.status === "nao-encontrado" && <div style={{ fontSize: 11.5, color: "#A5453F", marginTop: 4 }}>CNPJ não encontrado na Receita.</div>}
+                </div>
                 <div><FieldLabel>{f.tipo === "PJ" ? "Nome da loja" : "Nome da sua loja ou marca"}</FieldLabel><input value={f.nomeLoja} onChange={set("nomeLoja")} style={inputStyle} placeholder="Ex.: Studio Fit Moda" /></div>
               </div>
               {f.tipo === "PJ" && (<><FieldLabel>Razão social</FieldLabel><input value={f.razaoSocial} onChange={set("razaoSocial")} style={inputStyle} /></>)}
@@ -2186,7 +2243,11 @@ function SignupScreen({ whatsapp, onEntrar, onBack }) {
             <div style={box}>
               {titulo("Endereço de entrega")}
               <div style={row}>
-                <div><FieldLabel>CEP</FieldLabel><input value={f.cep} onChange={set("cep")} onBlur={(e) => buscarCep(e.target.value)} inputMode="numeric" style={inputStyle} placeholder="00000-000" /></div>
+                <div><FieldLabel>CEP</FieldLabel><input value={f.cep} onChange={set("cep")} inputMode="numeric" maxLength={9} style={inputStyle} placeholder="00000-000" />
+                  {cepStatus === "buscando" && <div style={{ fontSize: 11.5, color: TOKENS.graphite, marginTop: 4 }}>Buscando endereço…</div>}
+                  {cepStatus === "ok" && <div style={{ fontSize: 11.5, color: TOKENS.ok, marginTop: 4 }}>Endereço preenchido ✓ confira o número</div>}
+                  {cepStatus === "nao-encontrado" && <div style={{ fontSize: 11.5, color: "#A5453F", marginTop: 4 }}>CEP não encontrado — preencha o endereço à mão.</div>}
+                </div>
                 <div><FieldLabel>Cidade / UF</FieldLabel>
                   <div style={{ display: "flex", gap: 8 }}>
                     <input value={f.cidade} onChange={set("cidade")} style={inputStyle} placeholder="Cidade" />
