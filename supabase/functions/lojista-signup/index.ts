@@ -61,12 +61,12 @@ Deno.serve(async (req: Request) => {
     const admin = createClient(SUPABASE_URL, SERVICE_ROLE_KEY);
     const ip = (req.headers.get("x-forwarded-for") || "").split(",")[0].trim() || "desconhecido";
 
-    // Limites: 3 por IP por hora e 40 no total por dia
+    // Limites: 15 por IP por hora e 100 no total por dia
     const umaHora = new Date(Date.now() - 3600_000).toISOString();
     const umDia = new Date(Date.now() - 86400_000).toISOString();
     const { count: porIp } = await admin.from("signup_attempts").select("id", { count: "exact", head: true }).eq("ip", ip).gte("created_at", umaHora);
     const { count: total } = await admin.from("signup_attempts").select("id", { count: "exact", head: true }).gte("created_at", umDia);
-    if ((porIp || 0) >= 3 || (total || 0) >= 40) {
+    if ((porIp || 0) >= 15 || (total || 0) >= 100) {
       return json({ error: "Muitas tentativas de cadastro agora. Tente de novo mais tarde ou fale com a gente no WhatsApp." }, origin, 429);
     }
     await admin.from("signup_attempts").insert({ ip });
