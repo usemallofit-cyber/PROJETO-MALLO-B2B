@@ -102,7 +102,14 @@ function rowToOrder(r) {
     nfeStatus: r.nfe_status || null, nfeInvoiceId: r.nfe_invoice_id || null, nfeChave: r.nfe_chave || null,
     nfeNumero: r.nfe_numero || null, nfePdfUrl: r.nfe_pdf_url || null, nfeXmlUrl: r.nfe_xml_url || null,
     nfeErro: r.nfe_erro || null, nfeAmbiente: r.nfe_ambiente || null, nfeEmitidaEm: r.nfe_emitida_em || null,
-    nfeCancelMotivo: r.nfe_cancel_motivo || null };
+    nfeCancelMotivo: r.nfe_cancel_motivo || null,
+    // Pagamento online da lojista (venda direta). Só leitura no app: quem
+    // grava estes campos é o servidor (checkout, aviso do Asaas e expiração),
+    // por isso eles NÃO entram em orderToRow.
+    channel: r.channel || null, paymentStatus: r.payment_status || null, paymentExpiresAt: r.payment_expires_at || null,
+    paidAt: r.paid_at || null, paymentTotal: r.payment_total === null || r.payment_total === undefined ? null : Number(r.payment_total),
+    paymentMethod: r.payment_method || null, cardInstallments: r.card_installments || null,
+    pixQrImage: r.pix_qr_image || null, pixCopyPaste: r.pix_copy_paste || null, cardInvoiceUrl: r.card_invoice_url || null };
 }
 
 // Comissão de representante: porcentagem padrão por representante
@@ -259,6 +266,25 @@ function parseBRL(str) {
   return isNaN(n) ? 0 : n;
 }
 function formatBRL(n) { return n.toFixed(2).replace(".", ","); }
+
+// Configurações da venda direta (lojista): pedido mínimo padrão, parcelas
+// máximas no cartão e minutos para pagar antes de as peças voltarem ao estoque.
+function lojistaSettingsFromRow(r) {
+  const num = (v, d) => (v === null || v === undefined || v === "" || isNaN(Number(v)) ? d : Number(v));
+  return {
+    lojistaMinOrder: num(r?.lojista_min_order, 500),
+    lojistaMaxInstallments: num(r?.lojista_max_installments, 3),
+    lojistaPaymentMinutes: num(r?.lojista_payment_minutes, 15),
+  };
+}
+// Pedido que ainda não pode ir para a separação: lojista que não pagou,
+// pagamento expirado/cancelado ou pago sem estoque (precisa de atenção manual).
+const STATUS_FORA_DA_SEPARACAO = ["Pedido cancelado", "Aguardando pagamento", "Pagamento expirado", "Pago sem estoque"];
+function podeSeparar(o) {
+  if (STATUS_FORA_DA_SEPARACAO.includes(o.status)) return false;
+  if (o.channel === "lojista" && o.paymentStatus !== "paid") return false;
+  return true;
+}
 
 async function fileToCompressedDataUrl(file, maxW = 900, quality = 0.72) {
   const dataUrl = await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(file); });
@@ -1013,6 +1039,7 @@ export default function App() {
   const [cutBatches, setCutBatches] = useState([]);
   const [repSettings, setRepSettings] = useState([]);
   const [repGoals, setRepGoals] = useState([]);
+  const [clientAccounts, setClientAccounts] = useState([]);
   const [session, setSession] = useState(null);
   const [screen, setScreen] = useState("catalog");
   const [cart, setCart] = useState([]);
@@ -1025,26 +1052,34 @@ export default function App() {
   useEffect(() => { setBooted(true); }, []);
 
   async function loadAppData() {
-    await supabase.auth.getSession(); // garante que a sessão já está pronta antes das buscas abaixo
-    const [profRows, pRows, bRows, sRow, clRows, ordRows, siRows, cbRows, rsRows, rgRows] = await Promise.all([
+    const { data: sessData } = await supabase.auth.getSession(); // garante que a sessão já está pronta antes das buscas abaixo
+    // Lojista (login de cliente) não lê a tabela de produtos direto: usa a
+    // vitrine segura do servidor (catalog_products), que não traz custo nem
+    // estoque "em produção".
+    const myId = sessData?.session?.user?.id;
+    const myProf = myId ? await withRetry(() => supabase.from("profiles").select("role").eq("id", myId).maybeSingle()) : { data: null };
+    const isClientRole = myProf?.data?.role === "client";
+    const [profRows, pRows, bRows, sRow, clRows, ordRows, siRows, cbRows, rsRows, rgRows, caRows] = await Promise.all([
       withRetry(() => supabase.from("profiles").select("*")),
-      withRetry(() => supabase.from("products").select("*")),
+      isClientRole ? withRetry(() => supabase.rpc("catalog_products")) : withRetry(() => supabase.from("products").select("*")),
       withRetry(() => supabase.from("banners").select("*").order("sort_order")),
       withRetry(() => supabase.from("settings").select("*").eq("id", 1).maybeSingle()),
       withRetry(() => supabase.from("clients").select("*")),
-      withRetry(() => supabase.from("orders").select("*")),
-      fetchAllStockItems(),
-      withRetry(() => supabase.from("cut_batches").select("*")),
+      isClientRole ? withRetry(() => supabase.rpc("my_orders")) : withRetry(() => supabase.from("orders").select("*")),
+      isClientRole ? Promise.resolve({ data: [] }) : fetchAllStockItems(),
+      isClientRole ? Promise.resolve({ data: [] }) : withRetry(() => supabase.from("cut_batches").select("*")),
       withRetry(() => supabase.from("rep_settings").select("*")),
       withRetry(() => supabase.from("rep_goals").select("*")),
+      withRetry(() => supabase.from("client_accounts").select("*")),
     ]);
     const finalUsers = {};
     (profRows.data || []).forEach((p) => { finalUsers[p.username] = { name: p.name, role: p.role, access: p.access, permissions: p.permissions, authEmail: AUTH_EMAIL_OVERRIDES[p.username] || `${p.username}@mallo.internal` }; });
     setUsers(finalUsers);
     setProducts((pRows.data || []).map(rowToProduct));
     setBanners((bRows.data || []).map(rowToBanner));
-    setSettings(sRow.data ? { orderEmail: sRow.data.order_email || "", orderWhatsapp: sRow.data.order_whatsapp || "", categories: sRow.data.categories?.length ? sRow.data.categories : DEFAULT_CATEGORIES, colors: sRow.data.colors || [], fiscalEmitente: sRow.data.fiscal_emitente || {}, categoryGroups: sRow.data.category_groups || {} } : { orderEmail: "", orderWhatsapp: "", categories: DEFAULT_CATEGORIES, colors: [], fiscalEmitente: {}, categoryGroups: {} });
-    setClients((clRows.data || []).map(rowToClient)); setOrders((ordRows.data || []).map(rowToOrder));
+    setSettings(sRow.data ? { orderEmail: sRow.data.order_email || "", orderWhatsapp: sRow.data.order_whatsapp || "", categories: sRow.data.categories?.length ? sRow.data.categories : DEFAULT_CATEGORIES, colors: sRow.data.colors || [], fiscalEmitente: sRow.data.fiscal_emitente || {}, categoryGroups: sRow.data.category_groups || {}, ...lojistaSettingsFromRow(sRow.data) } : { orderEmail: "", orderWhatsapp: "", categories: DEFAULT_CATEGORIES, colors: [], fiscalEmitente: {}, categoryGroups: {}, ...lojistaSettingsFromRow(null) });
+    setClientAccounts((caRows?.data || []).map((r) => ({ username: r.username, clientId: r.client_id || null, minOrder: r.min_order === null || r.min_order === undefined ? null : Number(r.min_order) })));
+    setClients((clRows.data || []).map(rowToClient)); setOrders((ordRows.data || []).map((r) => rowToOrder(r && r.my_orders ? r.my_orders : r)));
     setStockItems((siRows.data || []).map(rowToStockItem));
     setCutBatches((cbRows.data || []).map(rowToCutBatch));
     setRepSettings((rsRows.data || []).map(rowToRepSetting));
@@ -1068,10 +1103,22 @@ export default function App() {
   const persistSettings = useCallback(async (next) => {
     setSettings(next);
     try {
-      const { error } = await supabase.from("settings").upsert({ id: 1, order_email: next.orderEmail, order_whatsapp: next.orderWhatsapp, categories: next.categories || DEFAULT_CATEGORIES, colors: next.colors || [], fiscal_emitente: next.fiscalEmitente || {}, category_groups: next.categoryGroups || {} });
+      const { error } = await supabase.from("settings").upsert({ id: 1, order_email: next.orderEmail, order_whatsapp: next.orderWhatsapp, categories: next.categories || DEFAULT_CATEGORIES, colors: next.colors || [], fiscal_emitente: next.fiscalEmitente || {}, category_groups: next.categoryGroups || {},
+        lojista_min_order: next.lojistaMinOrder ?? 500, lojista_max_installments: next.lojistaMaxInstallments ?? 3, lojista_payment_minutes: next.lojistaPaymentMinutes ?? 15 });
       if (error) throw error;
     } catch (e) { console.error("Erro ao salvar configurações:", e); }
   }, []);
+  // Liga o login da lojista ao cadastro de cliente (necessário para cobrar —
+  // o Asaas exige CPF/CNPJ) e guarda o pedido mínimo especial dela.
+  const saveClientAccount = useCallback(async (username, patch) => {
+    const current = clientAccounts.find((a) => a.username === username) || { username, clientId: null, minOrder: null };
+    const next = { ...current, ...patch };
+    const minOrder = next.minOrder === "" || next.minOrder === null || next.minOrder === undefined ? null : parseBRL(next.minOrder);
+    const { error } = await supabase.from("client_accounts").upsert({ username, client_id: next.clientId || null, min_order: minOrder, updated_at: new Date().toISOString() });
+    if (error) { alert("Não foi possível salvar agora: " + error.message); return false; }
+    setClientAccounts((list) => [...list.filter((a) => a.username !== username), { ...next, minOrder }]);
+    return true;
+  }, [clientAccounts]);
   // Se o nome da cor ainda não estiver no catálogo reutilizável (comparando
   // sem diferenciar maiúsculas/minúsculas), adiciona ela — assim, na próxima
   // vez (lançar corte ou cadastro direto), ela já aparece pronta pra
@@ -1323,7 +1370,7 @@ function rowToStockItem(r) {
   // precisa ir pro pedido de quem já comprou, em vez de virar estoque livre.
   function findPendingProducaoOrder(productId, variantId, size) {
     const ativos = orders
-      .filter((o) => o.status !== "Pedido completo" && o.status !== "Pedido cancelado")
+      .filter((o) => o.status !== "Pedido completo" && podeSeparar(o))
       .filter((o) => (o.items || []).some((it) => it.stockType === "producao" && it.productId === productId && it.variantId === variantId && it.size === size))
       .sort((a, b) => new Date(a.date) - new Date(b.date));
     for (const o of ativos) {
@@ -1458,6 +1505,15 @@ function rowToStockItem(r) {
     const order = orders.find((o) => o.id === orderId);
     if (!order) return;
     if (order.status === "Pedido cancelado") return; // trava: pedido cancelado não pode mudar de status novamente
+    // Pedido da lojista que ainda não foi pago (ou expirou) é controlado pelo
+    // servidor: ele devolve as peças sozinho se o prazo acabar. Mexer aqui
+    // devolveria o estoque duas vezes.
+    if (order.channel === "lojista" && (order.paymentStatus === "pending" || order.paymentStatus === "expired")) {
+      alert(order.paymentStatus === "pending"
+        ? "Este pedido está aguardando o pagamento online. Se a lojista não pagar no prazo, o sistema cancela sozinho e devolve as peças."
+        : "O pagamento deste pedido expirou e as peças já voltaram para o estoque.");
+      return;
+    }
     if (newStatus === "Pedido cancelado") {
       const qtdItens = order.items.reduce((a, it) => a + it.qty, 0);
       const confirmed = confirm(`Cancelar o pedido de "${order.clientName}"? ${qtdItens} peça(s) vão voltar para o estoque. Depois de cancelado, este pedido não poderá mais ser reativado.`);
@@ -1683,6 +1739,26 @@ function rowToStockItem(r) {
     setSelectedClient(null);
   }
 
+  // Venda direta da lojista: o servidor reserva as peças por alguns minutos,
+  // calcula o total e gera o Pix. A separação só começa depois do pagamento.
+  async function lojistaCheckout(note) {
+    if (!cart.length || !session) return { error: "Carrinho vazio." };
+    if (cart.some((c) => c.stockType === "producao")) return { error: "Peças em produção não podem ser compradas pela vitrine. Remova esses itens do carrinho." };
+    const items = cart.map((c) => ({ productId: c.productId, variantId: c.variantId, size: c.size, qty: c.qty }));
+    await supabase.auth.getSession();
+    // Chamada única (sem repetir automaticamente): repetir poderia reservar o pedido duas vezes.
+    const { data, error } = await supabase.functions.invoke("lojista-checkout", { body: { action: "create", items, note: note || "" } });
+    if (error) {
+      let body = null;
+      try { body = await error.context?.json?.(); } catch { body = null; }
+      return body?.error ? body : { error: "Não foi possível gerar o pagamento agora. Tente novamente." };
+    }
+    if (data?.error) return data;
+    persistCart([]);
+    await loadAppData();
+    return data;
+  }
+
   if (!booted) {
     return <div style={{ background: TOKENS.ink, minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", color: TOKENS.sand, fontFamily: "system-ui" }}>Carregando catálogo…</div>;
   }
@@ -1692,18 +1768,24 @@ function rowToStockItem(r) {
 
   const showPrice = session.role === "admin" || session.role === "admincentral" || session.role === "representante" || session.access === "atacado";
   const needsClientSelect = session.role === "admin" || session.role === "admincentral" || session.role === "representante";
+  // Lojista com acesso de atacado = venda direta (paga online na hora).
+  const isLojista = session.role === "client" && session.access === "atacado";
+  const myAccount = clientAccounts.find((a) => a.username === session.username);
+  const lojistaMin = myAccount?.minOrder ?? settings.lojistaMinOrder ?? 500;
   const isStaff = session.role === "admin" || session.role === "admincentral";
   const clientsForCart = session.role === "representante" ? clients.filter((c) => c.repUsername === session.username) : clients;
 
   return (
     <div style={{ minHeight: "100vh", background: TOKENS.ivory, fontFamily: "system-ui, -apple-system, sans-serif" }}>
-      <TopBar session={session} screen={screen} setScreen={setScreen} onLogout={handleLogout} cartCount={cart.reduce((a, c) => a + c.qty, 0)} onOpenCart={() => setCartOpen(true)} />
+      <TopBar session={session} screen={screen} setScreen={setScreen} onLogout={handleLogout} cartCount={cart.reduce((a, c) => a + c.qty, 0)} onOpenCart={() => setCartOpen(true)} isLojista={isLojista} />
       {screen === "admin" && (session.role === "admin" || session.role === "admincentral") ? (
-        <AdminPanel users={users} setUsers={persistUsers} products={products} setProducts={persistProducts} banners={banners} setBanners={persistBanners} settings={settings} setSettings={persistSettings} clients={clients} setClients={persistClients} orders={orders} setOrders={persistOrders} updateStatus={updateOrderStatus} onCopyOrder={copyOrderToCart} stockItems={stockItems} setStockItems={persistStockItems} scanReceiveStock={scanReceiveStock} scanCollectOrder={scanCollectOrder} session={session} cutBatches={cutBatches} persistCutBatches={persistCutBatches} lancarCorte={lancarCorte} garantirProdutoVariante={garantirProdutoVariante} persistProducts={persistProducts} aprovarCorte={aprovarCorte} rejeitarCorte={rejeitarCorte} excluirCortes={excluirCortes} garantirCorNoCatalogo={garantirCorNoCatalogo} repSettings={repSettings} persistRepSettings={persistRepSettings} repGoals={repGoals} persistRepGoals={persistRepGoals} emitirNfe={emitirNfe} cancelarNfe={cancelarNfe} atualizarStatusNfe={atualizarStatusNfe} vincularClienteAoPedido={vincularClienteAoPedido} />
+        <AdminPanel users={users} setUsers={persistUsers} products={products} setProducts={persistProducts} banners={banners} setBanners={persistBanners} settings={settings} setSettings={persistSettings} clients={clients} setClients={persistClients} orders={orders} setOrders={persistOrders} updateStatus={updateOrderStatus} onCopyOrder={copyOrderToCart} stockItems={stockItems} setStockItems={persistStockItems} scanReceiveStock={scanReceiveStock} scanCollectOrder={scanCollectOrder} session={session} cutBatches={cutBatches} persistCutBatches={persistCutBatches} lancarCorte={lancarCorte} garantirProdutoVariante={garantirProdutoVariante} persistProducts={persistProducts} aprovarCorte={aprovarCorte} rejeitarCorte={rejeitarCorte} excluirCortes={excluirCortes} garantirCorNoCatalogo={garantirCorNoCatalogo} repSettings={repSettings} persistRepSettings={persistRepSettings} repGoals={repGoals} persistRepGoals={persistRepGoals} emitirNfe={emitirNfe} cancelarNfe={cancelarNfe} atualizarStatusNfe={atualizarStatusNfe} vincularClienteAoPedido={vincularClienteAoPedido} clientAccounts={clientAccounts} saveClientAccount={saveClientAccount} />
       ) : screen === "central" && session.role === "admincentral" ? (
         <AdminCentralPanel users={users} setUsers={persistUsers} products={products} setProducts={persistProducts} orders={orders} updateStatus={updateOrderStatus} clients={clients} onCopyOrder={copyOrderToCart} emitirNfe={emitirNfe} cancelarNfe={cancelarNfe} atualizarStatusNfe={atualizarStatusNfe} vincularClienteAoPedido={vincularClienteAoPedido} />
       ) : screen === "rep-clients" && session.role === "representante" ? (
         <RepClientsPanel clients={clients} setClients={persistClients} session={session} />
+      ) : screen === "meus-pedidos" && isLojista ? (
+        <LojistaPedidos orders={orders} onReload={loadAppData} maxInstallments={settings.lojistaMaxInstallments ?? 3} />
       ) : screen === "rep-pedidos" && session.role === "representante" ? (
         <PedidosAdmin orders={orders} updateStatus={updateOrderStatus} scopeUsername={session.username} readOnly clients={clientsForCart} onCopyOrder={copyOrderToCart} />
       ) : (
@@ -1717,6 +1799,9 @@ function rowToStockItem(r) {
           clients={clientsForCart} needsClientSelect={needsClientSelect}
           selectedClient={selectedClient} setSelectedClient={setSelectedClient}
           onFinalizeOrder={finalizeOrder}
+          isLojista={isLojista} lojistaMin={lojistaMin} onLojistaCheckout={lojistaCheckout}
+          lojistaMaxInstallments={settings.lojistaMaxInstallments ?? 3}
+          onVerPedidos={() => { setCartOpen(false); setScreen("meus-pedidos"); loadAppData(); }}
         />
       )}
       <PrintableOrder cart={cart} showPrice={showPrice} session={session} client={selectedClient} />
@@ -1818,7 +1903,7 @@ function LoginScreen({ onLogin }) {
 }
 
 /* ---------------- TOP BAR ---------------- */
-function TopBar({ session, screen, setScreen, onLogout, cartCount, onOpenCart }) {
+function TopBar({ session, screen, setScreen, onLogout, cartCount, onOpenCart, isLojista }) {
   const roleLabel = session.role === "admincentral" ? "Admin Central" : session.role === "admin" ? "Administrador" : session.role === "representante" ? "Representante" : session.access === "atacado" ? "Cliente · Atacado" : "Visualização · Fotos";
   const isStaff = session.role === "admin" || session.role === "admincentral";
   return (
@@ -1842,6 +1927,12 @@ function TopBar({ session, screen, setScreen, onLogout, cartCount, onOpenCart })
             <button onClick={() => setScreen("catalog")} style={{ padding: "6px 14px", fontSize: 12.5, borderRadius: 2, border: "none", cursor: "pointer", background: screen === "catalog" ? TOKENS.wine : "transparent", color: TOKENS.ivory }}>Vitrine</button>
             <button onClick={() => setScreen("rep-clients")} style={{ padding: "6px 14px", fontSize: 12.5, borderRadius: 2, border: "none", cursor: "pointer", background: screen === "rep-clients" ? TOKENS.wine : "transparent", color: TOKENS.ivory, display: "flex", alignItems: "center", gap: 5 }}><Building2 size={12} /> Clientes</button>
             <button onClick={() => setScreen("rep-pedidos")} style={{ padding: "6px 14px", fontSize: 12.5, borderRadius: 2, border: "none", cursor: "pointer", background: screen === "rep-pedidos" ? TOKENS.wine : "transparent", color: TOKENS.ivory, display: "flex", alignItems: "center", gap: 5 }}><Archive size={12} /> Pedidos</button>
+          </div>
+        )}
+        {isLojista && (
+          <div style={{ display: "flex", background: TOKENS.inkSoft, borderRadius: 3, padding: 3 }}>
+            <button onClick={() => setScreen("catalog")} style={{ padding: "6px 14px", fontSize: 12.5, borderRadius: 2, border: "none", cursor: "pointer", background: screen === "catalog" ? TOKENS.wine : "transparent", color: TOKENS.ivory }}>Vitrine</button>
+            <button onClick={() => setScreen("meus-pedidos")} style={{ padding: "6px 14px", fontSize: 12.5, borderRadius: 2, border: "none", cursor: "pointer", background: screen === "meus-pedidos" ? TOKENS.wine : "transparent", color: TOKENS.ivory, display: "flex", alignItems: "center", gap: 5 }}><Archive size={12} /> Meus pedidos</button>
           </div>
         )}
         {screen === "catalog" && (
@@ -2157,7 +2248,7 @@ function buildOrderText(cart, session, showPrice, client, paymentCondition) {
   return text;
 }
 
-function CartDrawer({ cart, products, onClose, showPrice, updateCartQty, removeCartItem, clearCart, settings, session, clients, needsClientSelect, selectedClient, setSelectedClient, onFinalizeOrder }) {
+function CartDrawer({ cart, products, onClose, showPrice, updateCartQty, removeCartItem, clearCart, settings, session, clients, needsClientSelect, selectedClient, setSelectedClient, onFinalizeOrder, isLojista = false, lojistaMin = 500, onLojistaCheckout, lojistaMaxInstallments = 3, onVerPedidos }) {
   const [note, setNote] = useState("");
   const [step, setStep] = useState("list");
   const [downloading, setDownloading] = useState(false);
@@ -2177,10 +2268,28 @@ function CartDrawer({ cart, products, onClose, showPrice, updateCartQty, removeC
   const qtyTotal = qtyPronta + qtyProducao;
   const valorPronta = cart.filter((c) => c.stockType !== "producao").reduce((a, c) => a + parseBRL(c.price) * c.qty, 0);
   const valorProducao = cart.filter((c) => c.stockType === "producao").reduce((a, c) => a + parseBRL(c.price) * c.qty, 0);
-  const MIN_PEDIDO = 2500;
+  // Representante: mínimo de R$2.500 e condições 1x a 5x. Lojista (venda
+  // direta): mínimo próprio (padrão ou especial) e pagamento online na hora.
+  const MIN_PEDIDO = isLojista ? (Number(lojistaMin) || 0) : 2500;
   const MIN_PEDIDO_5X = 6000;
   const [paymentCondition, setPaymentCondition] = useState(null);
-  const showPaymentSection = showPrice && total >= MIN_PEDIDO;
+  const showPaymentSection = showPrice && !isLojista && total >= MIN_PEDIDO;
+  const [payOrder, setPayOrder] = useState(null);
+  const [checkingOut, setCheckingOut] = useState(false);
+  const [checkoutError, setCheckoutError] = useState("");
+  const lojistaBelowMin = isLojista && total < MIN_PEDIDO;
+  async function irParaPagamento() {
+    setCheckoutError("");
+    setCheckingOut(true);
+    const res = await onLojistaCheckout(note);
+    setCheckingOut(false);
+    if (res?.order) { setPayOrder(res.order); setNote(""); setStep("pay"); return; }
+    if (res?.shortages?.length) {
+      setCheckoutError("O estoque de algumas peças mudou enquanto você montava o pedido: " + res.shortages.map((s) => `${s.model}${s.color ? " " + s.color : ""}${s.size ? " " + s.size : ""}${s.available !== undefined ? ` (só ${s.available})` : ""}`).join(", ") + ". Ajuste as quantidades e tente de novo.");
+    } else {
+      setCheckoutError(res?.error || "Não foi possível gerar o pagamento agora. Tente novamente.");
+    }
+  }
   const paymentOptions = useMemo(() => {
     if (!showPaymentSection) return [];
     const opts = [
@@ -2354,7 +2463,7 @@ function CartDrawer({ cart, products, onClose, showPrice, updateCartQty, removeC
               <div style={{ padding: "0 16px 16px", borderTop: `1px solid ${TOKENS.line}`, background: "#fff", paddingTop: 16 }}>
                 <div style={{ display: "flex", flexDirection: "column", gap: 3, marginBottom: 12, fontSize: 12, color: TOKENS.graphite }}>
                   <div style={{ display: "flex", justifyContent: "space-between" }}><span>Pronta entrega</span><span>{qtyPronta} peça{qtyPronta === 1 ? "" : "s"}{showPrice && <span style={{ color: valorPronta >= MIN_PEDIDO ? "#27500A" : "#A5453F", fontWeight: 600 }}> · R$ {formatBRL(valorPronta)}</span>}</span></div>
-                  <div style={{ display: "flex", justifyContent: "space-between" }}><span>Em produção</span><span>{qtyProducao} peça{qtyProducao === 1 ? "" : "s"}{showPrice && <span style={{ color: valorProducao >= MIN_PEDIDO ? "#27500A" : "#A5453F", fontWeight: 600 }}> · R$ {formatBRL(valorProducao)}</span>}</span></div>
+                  {(!isLojista || qtyProducao > 0) && <div style={{ display: "flex", justifyContent: "space-between" }}><span>Em produção</span><span>{qtyProducao} peça{qtyProducao === 1 ? "" : "s"}{showPrice && <span style={{ color: valorProducao >= MIN_PEDIDO ? "#27500A" : "#A5453F", fontWeight: 600 }}> · R$ {formatBRL(valorProducao)}</span>}</span></div>}
                   <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 600, color: TOKENS.ink, paddingTop: 3, borderTop: `1px dashed ${TOKENS.line}` }}>
                     <span>Total de peças</span>
                     <span>{qtyTotal}{showPrice && <span style={{ color: total >= MIN_PEDIDO ? "#27500A" : "#A5453F" }}> · R$ {formatBRL(total)}</span>}</span>
@@ -2383,13 +2492,33 @@ function CartDrawer({ cart, products, onClose, showPrice, updateCartQty, removeC
                 )}
 
                 {hasInsufficientStock && <div style={{ fontSize: 11.5, color: "#A5453F", marginBottom: 8, textAlign: "center" }}>Ajuste os itens em vermelho (estoque insuficiente) antes de finalizar.</div>}
+                {isLojista && (
+                  <>
+                    {lojistaBelowMin && <div style={{ fontSize: 11.5, color: "#A5453F", marginBottom: 8, textAlign: "center" }}>Pedido mínimo de R$ {formatBRL(MIN_PEDIDO)} — faltam R$ {formatBRL(MIN_PEDIDO - total)}.</div>}
+                    {qtyProducao > 0 && <div style={{ fontSize: 11.5, color: "#A5453F", marginBottom: 8, textAlign: "center" }}>Remova os itens em produção: na vitrine só vendemos pronta entrega.</div>}
+                    {checkoutError && <div style={{ fontSize: 11.5, color: "#A5453F", background: "#FBEAEA", border: "1px solid #E3B3B3", borderRadius: 3, padding: 10, marginBottom: 8 }}>{checkoutError}</div>}
+                    <button onClick={irParaPagamento} disabled={checkingOut || hasInsufficientStock || lojistaBelowMin || qtyProducao > 0}
+                      style={{ ...btnPrimary, width: "100%", justifyContent: "center", opacity: (checkingOut || hasInsufficientStock || lojistaBelowMin || qtyProducao > 0) ? 0.5 : 1, cursor: (checkingOut || hasInsufficientStock || lojistaBelowMin || qtyProducao > 0) ? "not-allowed" : "pointer" }}>
+                      {checkingOut ? "Reservando suas peças..." : "Ir para o pagamento"}
+                    </button>
+                    <div style={{ fontSize: 10.5, color: TOKENS.graphite, marginTop: 6, textAlign: "center", lineHeight: 1.5 }}>Suas peças ficam reservadas enquanto o tempo para pagar estiver correndo. Pix ou cartão.</div>
+                  </>
+                )}
+                {!isLojista && <>
                 <button onClick={() => { setFinalizedSnapshot({ items: cart, client: selectedClient, note, paymentCondition }); onFinalizeOrder(note, paymentCondition); setStep("finalize"); }} disabled={!clientReady || hasInsufficientStock || !paymentReady} title={!clientReady ? "Selecione um cliente para este pedido" : hasInsufficientStock ? "Ajuste os itens em vermelho antes de finalizar" : !paymentReady ? "Escolha a condição de pagamento" : ""} style={{ ...btnPrimary, width: "100%", justifyContent: "center", opacity: (clientReady && !hasInsufficientStock && paymentReady) ? 1 : 0.5, cursor: (clientReady && !hasInsufficientStock && paymentReady) ? "pointer" : "not-allowed" }}>Finalizar pedido</button>
                 {!clientReady && <div style={{ fontSize: 11, color: "#A5453F", marginTop: 6, textAlign: "center" }}>Selecione o cliente acima para continuar.</div>}
                 {clientReady && !paymentReady && <div style={{ fontSize: 11, color: "#A5453F", marginTop: 6, textAlign: "center" }}>Escolha a condição de pagamento acima para continuar.</div>}
+                </>}
                 <button onClick={() => { if (confirm("Esvaziar o carrinho?")) clearCart(); }} style={{ ...btnGhostSmall, width: "100%", justifyContent: "center", marginTop: 8 }}>Esvaziar carrinho</button>
               </div>
             )}
           </>
+        )}
+
+        {step === "pay" && payOrder && (
+          <div style={{ flex: 1, overflowY: "auto", padding: 20 }}>
+            <LojistaPaymentPanel order={payOrder} maxInstallments={lojistaMaxInstallments} onVerPedidos={onVerPedidos} onBack={() => { setPayOrder(null); setStep("list"); }} />
+          </div>
         )}
 
         {step === "finalize" && (
@@ -2452,6 +2581,201 @@ function CartDrawer({ cart, products, onClose, showPrice, updateCartQty, removeC
   );
 }
 
+/* ---------------- VENDA DIRETA (LOJISTA): PAGAMENTO ONLINE ---------------- */
+// Chama uma função do servidor e devolve sempre um objeto: em caso de erro,
+// a mensagem que o servidor mandou (em vez do genérico do supabase-js).
+async function chamarFuncao(nome, body) {
+  await supabase.auth.getSession();
+  const { data, error } = await supabase.functions.invoke(nome, { body });
+  if (error) {
+    let parsed = null;
+    try { parsed = await error.context?.json?.(); } catch { parsed = null; }
+    return parsed?.error ? parsed : { error: "Não foi possível falar com o servidor agora. Tente novamente." };
+  }
+  return data || {};
+}
+
+function formatTimer(ms) {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  return `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`;
+}
+
+// Tela de pagamento: Pix (QR + copia e cola) ou cartão (link do Asaas),
+// com o tempo correndo. Confere o status a cada poucos segundos — quem
+// confirma o pagamento é o servidor, a partir do aviso do Asaas.
+function LojistaPaymentPanel({ order, maxInstallments = 3, onBack, onVerPedidos }) {
+  const [now, setNow] = useState(Date.now());
+  const [paymentStatus, setPaymentStatus] = useState("pending");
+  const [copied, setCopied] = useState(false);
+  const [installments, setInstallments] = useState(1);
+  const [cardLoading, setCardLoading] = useState(false);
+  const [cardError, setCardError] = useState("");
+  const [cancelling, setCancelling] = useState(false);
+  const total = Number(order.total) || 0;
+  const expiresAt = new Date(order.expiresAt).getTime();
+  const remaining = expiresAt - now;
+  const parcelas = Math.max(1, Number(maxInstallments) || 1);
+
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
+  useEffect(() => {
+    let alive = true;
+    async function check() {
+      const { data } = await supabase.rpc("my_order_payment_status", { p_order_id: order.id });
+      if (alive && typeof data === "string" && data) setPaymentStatus(data);
+    }
+    check();
+    const t = setInterval(check, 4000);
+    return () => { alive = false; clearInterval(t); };
+  }, [order.id]);
+
+  function copiarPix() {
+    if (!order.pixCopyPaste) return;
+    navigator.clipboard?.writeText(order.pixCopyPaste);
+    setCopied(true); setTimeout(() => setCopied(false), 1800);
+  }
+  async function pagarComCartao() {
+    setCardError("");
+    // Abre a aba já no clique (senão o navegador bloqueia como pop-up)
+    const aba = window.open("about:blank", "_blank");
+    setCardLoading(true);
+    const res = await chamarFuncao("lojista-checkout", { action: "card", orderId: order.id, installments });
+    setCardLoading(false);
+    if (res?.invoiceUrl) {
+      if (aba) aba.location.href = res.invoiceUrl; else window.location.href = res.invoiceUrl;
+    } else {
+      if (aba) aba.close();
+      setCardError(res?.error || "Não foi possível abrir o pagamento no cartão agora.");
+    }
+  }
+  async function desistir() {
+    if (!confirm("Desistir deste pedido? As peças voltam para o estoque.")) return;
+    setCancelling(true);
+    await chamarFuncao("lojista-checkout", { action: "cancel", orderId: order.id });
+    setCancelling(false);
+    onBack?.();
+  }
+
+  const box = { background: "#fff", border: `1px solid ${TOKENS.line}`, borderRadius: 4, padding: 16, marginBottom: 14 };
+
+  if (paymentStatus === "paid") {
+    return (
+      <div style={{ textAlign: "center", padding: "30px 10px" }}>
+        <div style={{ width: 54, height: 54, borderRadius: "50%", background: "#EAF3DE", display: "flex", alignItems: "center", justifyContent: "center", margin: "0 auto 14px" }}><Check size={28} color={TOKENS.ok} /></div>
+        <div style={{ fontFamily: "Georgia, serif", fontSize: 20, color: TOKENS.ink, marginBottom: 8 }}>Pagamento confirmado!</div>
+        <div style={{ fontSize: 13, color: TOKENS.graphite, lineHeight: 1.6, marginBottom: 20 }}>Seu pedido de R$ {formatBRL(total)} já foi para a separação. Avisamos pelo WhatsApp quando for enviado.</div>
+        {onVerPedidos && <button onClick={onVerPedidos} style={{ ...btnPrimary, justifyContent: "center", width: "100%" }}><Archive size={14} /> Ver meus pedidos</button>}
+      </div>
+    );
+  }
+  if (paymentStatus === "paid_no_stock") {
+    return (
+      <div style={{ ...box, background: "#FAEEDA", borderColor: "#E8C58F" }}>
+        <div style={{ fontWeight: 600, marginBottom: 6, color: "#633806" }}>Recebemos seu pagamento</div>
+        <div style={{ fontSize: 12.5, color: "#633806", lineHeight: 1.6 }}>O pagamento chegou depois do prazo e algumas peças já tinham sido vendidas. Vamos falar com você pelo WhatsApp para trocar as peças ou devolver o valor.</div>
+      </div>
+    );
+  }
+  if (paymentStatus === "expired" || remaining <= 0) {
+    return (
+      <div style={{ textAlign: "center", padding: "30px 10px" }}>
+        <div style={{ fontFamily: "Georgia, serif", fontSize: 19, color: TOKENS.ink, marginBottom: 8 }}>O tempo para pagar acabou</div>
+        <div style={{ fontSize: 13, color: TOKENS.graphite, lineHeight: 1.6, marginBottom: 20 }}>As peças voltaram para o estoque. Se você já pagou, fique tranquila: o pagamento é conferido automaticamente e seu pedido aparece em "Meus pedidos".</div>
+        <button onClick={onBack} style={{ ...btnPrimary, justifyContent: "center", width: "100%" }}><ShoppingCart size={14} /> Montar o pedido de novo</button>
+      </div>
+    );
+  }
+
+  const urgente = remaining < 2 * 60 * 1000;
+  return (
+    <div>
+      <div style={{ ...box, textAlign: "center", background: urgente ? "#FCEBEB" : TOKENS.ivorySoft, borderColor: urgente ? "#E3B3B3" : TOKENS.sand }}>
+        <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: 1, color: urgente ? "#791F1F" : TOKENS.graphite }}>Suas peças estão reservadas por</div>
+        <div style={{ fontFamily: "Georgia, serif", fontSize: 40, color: urgente ? "#A5453F" : TOKENS.wine, lineHeight: 1.2, fontVariantNumeric: "tabular-nums" }}>{formatTimer(remaining)}</div>
+        <div style={{ fontSize: 12.5, color: TOKENS.ink }}>Total: <b>R$ {formatBRL(total)}</b></div>
+      </div>
+
+      <div style={box}>
+        <div style={{ fontWeight: 600, fontSize: 14, color: TOKENS.ink, marginBottom: 10 }}>Pagar com Pix</div>
+        {order.pixQrImage
+          ? <img src={`data:image/png;base64,${order.pixQrImage}`} alt="QR Code Pix" style={{ width: 200, height: 200, display: "block", margin: "0 auto 12px" }} />
+          : <div style={{ fontSize: 12, color: TOKENS.graphite, marginBottom: 10 }}>QR Code indisponível — use o código abaixo.</div>}
+        {order.pixCopyPaste && (
+          <>
+            <div style={{ fontSize: 11, color: TOKENS.graphite, marginBottom: 4 }}>Pix copia e cola</div>
+            <textarea readOnly value={order.pixCopyPaste} rows={3} onFocus={(e) => e.target.select()} style={{ width: "100%", boxSizing: "border-box", fontFamily: "monospace", fontSize: 11, border: `1px solid ${TOKENS.line}`, borderRadius: 3, padding: 8, resize: "none", background: TOKENS.ivory }} />
+            <button onClick={copiarPix} style={{ ...btnPrimary, width: "100%", justifyContent: "center", marginTop: 8, background: copied ? TOKENS.ok : TOKENS.wine }}><Copy size={14} /> {copied ? "Código copiado!" : "Copiar código Pix"}</button>
+          </>
+        )}
+        <div style={{ fontSize: 11, color: TOKENS.graphite, marginTop: 8, lineHeight: 1.5 }}>Assim que o Pix cair, esta tela muda sozinha.</div>
+      </div>
+
+      <div style={box}>
+        <div style={{ fontWeight: 600, fontSize: 14, color: TOKENS.ink, marginBottom: 10 }}>Pagar com cartão de crédito</div>
+        {parcelas > 1 && (
+          <select value={installments} onChange={(e) => setInstallments(Number(e.target.value))} style={{ ...inputStyle, marginBottom: 8 }}>
+            {Array.from({ length: parcelas }, (_, i) => i + 1).map((n) => (
+              <option key={n} value={n}>{n}x de R$ {formatBRL(total / n)}{n > 1 ? " sem juros" : " (à vista)"}</option>
+            ))}
+          </select>
+        )}
+        <button onClick={pagarComCartao} disabled={cardLoading} style={{ ...btnGhostSmall, width: "100%", justifyContent: "center", padding: "10px 0", opacity: cardLoading ? 0.6 : 1 }}>{cardLoading ? "Abrindo..." : "Pagar com cartão"}</button>
+        {cardError && <div style={{ fontSize: 11.5, color: "#A5453F", marginTop: 8 }}>{cardError}</div>}
+        <div style={{ fontSize: 11, color: TOKENS.graphite, marginTop: 8, lineHeight: 1.5 }}>Abre a página segura do Asaas em outra aba. Depois de pagar, volte aqui.</div>
+      </div>
+
+      <button onClick={desistir} disabled={cancelling} style={{ background: "none", border: "none", color: TOKENS.graphite, fontSize: 12, textDecoration: "underline", cursor: "pointer", display: "block", margin: "0 auto" }}>{cancelling ? "Cancelando..." : "Desistir deste pedido"}</button>
+    </div>
+  );
+}
+
+// "Meus pedidos" da lojista: só os pedidos dela (o banco já filtra).
+function LojistaPedidos({ orders, onReload, maxInstallments }) {
+  const [paying, setPaying] = useState(null);
+  const lista = useMemo(() => (orders || []).slice().sort((a, b) => new Date(b.date) - new Date(a.date)), [orders]);
+  useEffect(() => { onReload?.(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  return (
+    <div style={{ maxWidth: 720, margin: "0 auto", padding: "24px 16px" }}>
+      <div style={{ fontFamily: "Georgia, serif", fontSize: 22, color: TOKENS.ink, marginBottom: 16 }}>Meus pedidos</div>
+      {lista.length === 0 && <div style={{ color: TOKENS.graphite, fontSize: 13 }}>Você ainda não fez nenhum pedido.</div>}
+      {lista.map((o) => {
+        const pecas = (o.items || []).reduce((a, it) => a + it.qty, 0);
+        const total = o.paymentTotal ?? (o.items || []).reduce((a, it) => a + Number(it.price || 0) * it.qty, 0);
+        const colors = ORDER_STATUS_COLORS[o.status] || { bg: TOKENS.ivorySoft, fg: TOKENS.graphite };
+        const podePagar = o.paymentStatus === "pending" && new Date(o.paymentExpiresAt).getTime() > Date.now();
+        return (
+          <div key={o.id} style={{ background: "#fff", border: `1px solid ${TOKENS.line}`, borderRadius: 4, padding: 14, marginBottom: 10, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+            <div>
+              <div style={{ fontSize: 13.5, fontWeight: 600, color: TOKENS.ink }}>{new Date(o.date).toLocaleString("pt-BR", { dateStyle: "short", timeStyle: "short" })} · R$ {formatBRL(Number(total) || 0)}</div>
+              <div style={{ fontSize: 11.5, color: TOKENS.graphite, marginTop: 2 }}>{pecas} peça{pecas === 1 ? "" : "s"}{o.paymentCondition?.label ? ` · ${o.paymentCondition.label}` : ""}</div>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <span style={{ fontSize: 11.5, padding: "3px 9px", borderRadius: 3, background: colors.bg, color: colors.fg }}>{o.status}</span>
+              {podePagar && <button onClick={() => setPaying(o)} style={btnPrimary}>Pagar agora</button>}
+            </div>
+          </div>
+        );
+      })}
+      {paying && (
+        <div style={{ position: "fixed", inset: 0, zIndex: 70, display: "flex", justifyContent: "flex-end" }}>
+          <div onClick={() => { setPaying(null); onReload?.(); }} style={{ position: "absolute", inset: 0, background: "rgba(23,22,26,0.5)" }} />
+          <div style={{ position: "relative", width: "100%", maxWidth: 420, height: "100%", background: TOKENS.ivory, overflowY: "auto", padding: 20, boxSizing: "border-box" }}>
+            <button onClick={() => { setPaying(null); onReload?.(); }} style={{ ...btnGhostSmall, marginBottom: 14 }}><ChevronLeft size={13} /> Voltar</button>
+            <LojistaPaymentPanel
+              order={{ id: paying.id, total: paying.paymentTotal, expiresAt: paying.paymentExpiresAt, pixQrImage: paying.pixQrImage, pixCopyPaste: paying.pixCopyPaste }}
+              maxInstallments={maxInstallments}
+              onBack={() => { setPaying(null); onReload?.(); }}
+              onVerPedidos={() => { setPaying(null); onReload?.(); }}
+            />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function PrintableOrder({ cart, showPrice, session, client }) {
   const total = cart.reduce((a, c) => a + parseBRL(c.price) * c.qty, 0);
   return (
@@ -2480,7 +2804,7 @@ function PrintableOrder({ cart, showPrice, session, client }) {
 }
 
 /* ---------------- ADMIN (funcionário) ---------------- */
-function AdminPanel({ users, setUsers, products, setProducts, banners, setBanners, settings, setSettings, clients, setClients, orders, setOrders, updateStatus, onCopyOrder, stockItems, setStockItems, scanReceiveStock, scanCollectOrder, session, cutBatches, persistCutBatches, lancarCorte, garantirProdutoVariante, persistProducts, aprovarCorte, rejeitarCorte, excluirCortes, garantirCorNoCatalogo, repSettings, persistRepSettings, repGoals, persistRepGoals, emitirNfe, cancelarNfe, atualizarStatusNfe, vincularClienteAoPedido }) {
+function AdminPanel({ users, setUsers, products, setProducts, banners, setBanners, settings, setSettings, clients, setClients, orders, setOrders, updateStatus, onCopyOrder, stockItems, setStockItems, scanReceiveStock, scanCollectOrder, session, cutBatches, persistCutBatches, lancarCorte, garantirProdutoVariante, persistProducts, aprovarCorte, rejeitarCorte, excluirCortes, garantirCorNoCatalogo, repSettings, persistRepSettings, repGoals, persistRepGoals, emitirNfe, cancelarNfe, atualizarStatusNfe, vincularClienteAoPedido, clientAccounts = [], saveClientAccount }) {
   const tabsAll = [
     { id: "produtos", label: "Produtos & Estoque", icon: Package },
     { id: "itens", label: "Listagem de itens", icon: ListOrdered },
@@ -2520,7 +2844,7 @@ function AdminPanel({ users, setUsers, products, setProducts, banners, setBanner
       {tab === "pedidos" && <PedidosAdmin orders={orders} updateStatus={updateStatus} clients={clients} onCopyOrder={onCopyOrder} settings={settings} products={products} emitirNfe={emitirNfe} cancelarNfe={cancelarNfe} atualizarStatusNfe={atualizarStatusNfe} vincularClienteAoPedido={vincularClienteAoPedido} />}
       {tab === "representantes-painel" &&<RepresentantesAdmin users={users} orders={orders} setOrders={setOrders} repSettings={repSettings} persistRepSettings={persistRepSettings} repGoals={repGoals} persistRepGoals={persistRepGoals} />}
       {tab === "clientes" && <ClientRegistryAdmin clients={clients} setClients={setClients} users={users} repFilterEnabled />}
-      {tab === "login-clientes" && <ClientesAdmin users={users} setUsers={setUsers} role="client" title="Login de Clientes" />}
+      {tab === "login-clientes" && <ClientesAdmin users={users} setUsers={setUsers} role="client" title="Login de Clientes" clients={clients} clientAccounts={clientAccounts} saveClientAccount={saveClientAccount} />}
       {tab === "representantes" && <ClientesAdmin users={users} setUsers={setUsers} role="representante" title="Login de Representantes" />}
       {tab === "banners" && <BannersAdmin banners={banners} setBanners={setBanners} />}
       {tab === "config" && <SettingsAdmin settings={settings} setSettings={setSettings} products={products} setProducts={setProducts} />}
@@ -2749,6 +3073,19 @@ function SettingsAdmin({ settings, setSettings, products = [], setProducts }) {
   const [saved, setSaved] = useState(false);
   function save() { setSettings({ ...settings, orderEmail: email.trim(), orderWhatsapp: whats.trim() }); setSaved(true); setTimeout(() => setSaved(false), 1500); }
 
+  // Venda direta (lojista)
+  const [ljMin, setLjMin] = useState(String(settings.lojistaMinOrder ?? 500).replace(".", ","));
+  const [ljParcelas, setLjParcelas] = useState(String(settings.lojistaMaxInstallments ?? 3));
+  const [ljMinutos, setLjMinutos] = useState(String(settings.lojistaPaymentMinutes ?? 15));
+  const [savedLj, setSavedLj] = useState(false);
+  function saveLojista() {
+    const parcelas = Math.min(12, Math.max(1, parseInt(ljParcelas, 10) || 1));
+    const minutos = Math.min(1440, Math.max(5, parseInt(ljMinutos, 10) || 15));
+    setSettings({ ...settings, lojistaMinOrder: parseBRL(ljMin), lojistaMaxInstallments: parcelas, lojistaPaymentMinutes: minutos });
+    setLjParcelas(String(parcelas)); setLjMinutos(String(minutos));
+    setSavedLj(true); setTimeout(() => setSavedLj(false), 1500);
+  }
+
   const categoriasNcm = settings.categories || DEFAULT_CATEGORIES;
   const [ncmPorCategoria, setNcmPorCategoria] = useState({});
   const [aplicandoCat, setAplicandoCat] = useState("");
@@ -2811,6 +3148,20 @@ function SettingsAdmin({ settings, setSettings, products = [], setProducts }) {
         <div style={{ fontSize: 11, color: TOKENS.graphite, marginTop: 14, lineHeight: 1.5 }}>
           Observação: e-mail e WhatsApp são protocolos de texto — não é possível embutir fotos dentro da mensagem em si. Por isso, ao finalizar o pedido, o cliente também pode baixar um PDF ou PNG (com a foto principal de cada peça) para anexar antes de enviar.
         </div>
+      </div>
+
+      <div style={{ background: "#fff", border: `1px solid ${TOKENS.line}`, borderRadius: 4, padding: 22, maxWidth: 460 }}>
+        <div style={{ fontFamily: "Georgia, serif", fontSize: 17, marginBottom: 4 }}>Venda direta (lojistas)</div>
+        <div style={{ fontSize: 12, color: TOKENS.graphite, marginBottom: 16, lineHeight: 1.5 }}>Vale para logins de cliente com acesso de atacado. Elas pagam online (Pix ou cartão) e o pedido só vai para a separação depois de pago. Representantes continuam com o mínimo de R$ 2.500 e as condições de sempre.</div>
+        <FieldLabel>Pedido mínimo padrão (R$)</FieldLabel>
+        <input value={ljMin} onChange={(e) => setLjMin(e.target.value)} style={inputStyle} placeholder="500,00" />
+        <div style={{ fontSize: 11, color: TOKENS.graphite, margin: "-6px 0 12px" }}>Para liberar um mínimo especial a uma lojista (ex.: R$ 350), use a aba Login de Clientes.</div>
+        <FieldLabel>Parcelas máximas no cartão (sem juros)</FieldLabel>
+        <input value={ljParcelas} onChange={(e) => setLjParcelas(e.target.value)} style={inputStyle} inputMode="numeric" />
+        <FieldLabel>Minutos para pagar antes de as peças voltarem ao estoque</FieldLabel>
+        <input value={ljMinutos} onChange={(e) => setLjMinutos(e.target.value)} style={inputStyle} inputMode="numeric" />
+        <button onClick={saveLojista} style={{ ...btnPrimary, marginTop: 16 }}><Check size={15} /> Salvar</button>
+        {savedLj && <span style={{ marginLeft: 10, fontSize: 12, color: TOKENS.ok }}>Salvo!</span>}
       </div>
 
       <div style={{ background: "#fff", border: `1px solid ${TOKENS.line}`, borderRadius: 4, padding: 22, maxWidth: 520 }}>
@@ -3025,7 +3376,7 @@ function RepClientsPanel({ clients, setClients, session }) {
   );
 }
 
-const ORDER_STATUSES = ["Enviado à fábrica", "Crédito liberado", "Crédito bloqueado", "Pedido em preparação", "Pedido enviado", "Pedido completo", "Pedido cancelado"];
+const ORDER_STATUSES = ["Enviado à fábrica", "Aguardando pagamento", "Pagamento confirmado", "Crédito liberado", "Crédito bloqueado", "Pedido em preparação", "Pedido enviado", "Pedido completo", "Pedido cancelado", "Pagamento expirado", "Pago sem estoque"];
 const ORDER_STATUS_COLORS = {
   "Enviado à fábrica": { bg: "#E6F1FB", fg: "#0C447C" },
   "Crédito liberado": { bg: "#EAF3DE", fg: "#27500A" },
@@ -3034,6 +3385,10 @@ const ORDER_STATUS_COLORS = {
   "Pedido enviado": { bg: "#EEEDFE", fg: "#3C3489" },
   "Pedido completo": { bg: "#EAF3DE", fg: "#1F4E10" },
   "Pedido cancelado": { bg: "#F3DCDC", fg: "#6E2C2C" },
+  "Aguardando pagamento": { bg: "#FAEEDA", fg: "#633806" },
+  "Pagamento confirmado": { bg: "#EAF3DE", fg: "#27500A" },
+  "Pagamento expirado": { bg: "#EDE6D8", fg: "#5F5A52" },
+  "Pago sem estoque": { bg: "#FCEBEB", fg: "#791F1F" },
 };
 
 const NFE_STATUS_INFO = {
@@ -3127,6 +3482,14 @@ function PedidosAdmin({ orders, updateStatus, scopeUsername, readOnly, clients =
                 )}
                 {lastLog && <div style={{ fontSize: 10, color: TOKENS.graphite, marginTop: 4 }}>Alterado por {lastLog.by} · {new Date(lastLog.when).toLocaleString("pt-BR")}</div>}
                 {o.paymentCondition && <div style={{ fontSize: 10.5, color: TOKENS.wine, marginTop: 4 }}>Pagamento: {o.paymentCondition.label}{o.paymentCondition.discountPct ? ` (${o.paymentCondition.discountPct}% desc.)` : ""}</div>}
+                {o.channel === "lojista" && (
+                  <div style={{ fontSize: 10.5, color: o.paymentStatus === "paid" ? TOKENS.ok : o.paymentStatus === "paid_no_stock" ? "#A5453F" : TOKENS.graphite, marginTop: 2 }}>
+                    Venda direta (lojista) · {o.paymentStatus === "paid" ? `pago online${o.paidAt ? " em " + new Date(o.paidAt).toLocaleString("pt-BR", { dateStyle: "short", timeStyle: "short" }) : ""}`
+                      : o.paymentStatus === "pending" ? `aguardando pagamento até ${o.paymentExpiresAt ? new Date(o.paymentExpiresAt).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" }) : "—"}`
+                      : o.paymentStatus === "paid_no_stock" ? "PAGO, mas faltou estoque — falar com a lojista (trocar peças ou devolver o valor)"
+                      : "pagamento não realizado"}
+                  </div>
+                )}
                 {o.note && <div style={{ fontSize: 11, color: "#633806", background: "#FAEEDA", padding: "4px 8px", borderRadius: 3, marginTop: 5 }}><b>Obs:</b> {o.note}</div>}
                 {o.status === "Pedido completo" && o.collectedBy && <div style={{ fontSize: 10, color: TOKENS.ok, marginTop: 2 }}>Coletado por {o.collectedBy} · {o.collectedAt ? new Date(o.collectedAt).toLocaleString("pt-BR") : ""}</div>}
               </div>
@@ -3700,7 +4063,7 @@ function RelatoriosCorteAdmin({ cutBatches, products, orders, stockItems }) {
   // bastante pra cobrir a quantidade comprada — pra cobrar a produção antes
   // do cliente reclamar.
   const pedidosEsperando = useMemo(() => {
-    const ativos = (orders || []).filter((o) => o.status !== "Pedido completo" && o.status !== "Pedido cancelado");
+    const ativos = (orders || []).filter((o) => o.status !== "Pedido completo" && podeSeparar(o));
     const linhas = [];
     ativos.forEach((o) => {
       (o.items || []).forEach((it) => {
@@ -4292,7 +4655,7 @@ function ReceberEstoqueView({ scanReceiveStock, onBack }) {
 }
 
 function ColetarPedidoLista({ orders, onSelect, onView, onBack }) {
-  const relevant = orders.filter((o) => o.status !== "Pedido cancelado").slice().reverse();
+  const relevant = orders.filter((o) => podeSeparar(o)).slice().reverse();
   const withProgress = relevant.map((o) => {
     const total = o.items.reduce((a, it) => a + it.qty, 0);
     const collected = o.items.reduce((a, it) => a + (it.collected || 0), 0);
@@ -5561,7 +5924,8 @@ function VariantEditor({ v, colors, category, isFirst, isLast, onChange, onRemov
   );
 }
 
-function ClientesAdmin({ users, setUsers, role, title }) {
+function ClientesAdmin({ users, setUsers, role, title, clients = [], clientAccounts = [], saveClientAccount }) {
+  const [editingVenda, setEditingVenda] = useState(null); // username com o painel "Venda direta" aberto
   const [name, setName] = useState("");
   const [access, setAccess] = useState("atacado");
   const [permissions, setPermissions] = useState(ALL_PERMISSION_IDS);
@@ -5688,15 +6052,61 @@ function ClientesAdmin({ users, setUsers, role, title }) {
                   </div>
                 </div>
                 <div style={{ display: "flex", gap: 8 }}>
+                  {role === "client" && u.access === "atacado" && saveClientAccount && <button onClick={() => setEditingVenda(editingVenda === username ? null : username)} style={btnGhostSmall}><ShoppingCart size={13} /> Venda direta</button>}
                   {role === "admin" && <button onClick={() => setEditingPerms(editingPerms === username ? null : username)} style={btnGhostSmall}><ShieldCheck size={13} /> Permissões</button>}
                   <button onClick={() => resetPassword(username)} disabled={revokingId === username} style={btnGhostSmall}><Lock size={13} /> Redefinir senha</button>
                   <button onClick={() => revoke(username)} disabled={revokingId === username} style={{ ...btnGhostSmall, color: "#A5453F" }}><Trash2 size={13} /> {revokingId === username ? "Revogando..." : "Revogar"}</button>
                 </div>
               </div>
               {editingPerms === username && <EditPermissoesInline current={u.permissions || ALL_PERMISSION_IDS} onSave={(perms) => savePermissions(username, perms)} onCancel={() => setEditingPerms(null)} />}
+              {role === "client" && u.access === "atacado" && (() => {
+                const acct = clientAccounts.find((a) => a.username === username);
+                const cli = acct?.clientId ? clients.find((c) => c.id === acct.clientId) : null;
+                return (
+                  <div style={{ fontSize: 11.5, marginTop: 4, color: cli ? TOKENS.graphite : "#A5453F" }}>
+                    {cli ? `Cadastro: ${cli.buyerName || cli.razaoSocial}` : "Sem cadastro de cliente ligado — ainda não consegue pagar online"}
+                    {acct?.minOrder !== null && acct?.minOrder !== undefined ? ` · mínimo especial R$ ${formatBRL(Number(acct.minOrder))}` : ""}
+                  </div>
+                );
+              })()}
+              {editingVenda === username && (
+                <VendaDiretaInline
+                  account={clientAccounts.find((a) => a.username === username)}
+                  clients={clients}
+                  onSave={async (patch) => { const ok = await saveClientAccount(username, patch); if (ok) setEditingVenda(null); }}
+                  onCancel={() => setEditingVenda(null)}
+                />
+              )}
             </div>
           ))}
         </div>
+      </div>
+    </div>
+  );
+}
+
+// Liga o login da lojista ao cadastro de cliente (o Asaas exige CPF/CNPJ
+// para cobrar) e define um pedido mínimo especial só para ela.
+function VendaDiretaInline({ account, clients, onSave, onCancel }) {
+  const [clientId, setClientId] = useState(account?.clientId || "");
+  const [minOrder, setMinOrder] = useState(account?.minOrder === null || account?.minOrder === undefined ? "" : String(account.minOrder).replace(".", ","));
+  const [saving, setSaving] = useState(false);
+  const ordenados = useMemo(() => clients.slice().sort((a, b) => (a.buyerName || a.razaoSocial || "").localeCompare(b.buyerName || b.razaoSocial || "")), [clients]);
+  const escolhido = clients.find((c) => c.id === clientId);
+  const semDoc = escolhido && !String(escolhido.cnpj || "").replace(/\D/g, "") && !String(escolhido.cpf || "").replace(/\D/g, "");
+  return (
+    <div style={{ marginTop: 10, background: TOKENS.ivorySoft, borderRadius: 4, padding: 12 }}>
+      <FieldLabel>Cadastro de cliente desta lojista</FieldLabel>
+      <select value={clientId} onChange={(e) => setClientId(e.target.value)} style={inputStyle}>
+        <option value="">— escolha o cadastro —</option>
+        {ordenados.map((c) => <option key={c.id} value={c.id}>{c.buyerName || c.razaoSocial}{c.cnpj ? ` · CNPJ ${c.cnpj}` : c.cpf ? ` · CPF ${c.cpf}` : ""}</option>)}
+      </select>
+      {semDoc && <div style={{ fontSize: 11, color: "#A5453F", margin: "-6px 0 10px" }}>Este cadastro não tem CPF nem CNPJ — preencha na aba Clientes, senão o pagamento online não funciona.</div>}
+      <FieldLabel>Pedido mínimo especial (R$) — deixe vazio para usar o padrão</FieldLabel>
+      <input value={minOrder} onChange={(e) => setMinOrder(e.target.value)} style={inputStyle} placeholder="Ex.: 350,00" />
+      <div style={{ display: "flex", gap: 8, marginTop: 4 }}>
+        <button disabled={saving} onClick={async () => { setSaving(true); await onSave({ clientId: clientId || null, minOrder: minOrder.trim() === "" ? null : minOrder }); setSaving(false); }} style={btnPrimary}><Check size={14} /> {saving ? "Salvando..." : "Salvar"}</button>
+        <button onClick={onCancel} style={btnGhostSmall}>Cancelar</button>
       </div>
     </div>
   );
