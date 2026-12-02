@@ -1045,6 +1045,20 @@ export default function App() {
   const [cart, setCart] = useState([]);
   const [cartOpen, setCartOpen] = useState(false);
   const [selectedClient, setSelectedClient] = useState(null);
+  // Qual conta está logada NESTA tela. O login fica guardado no navegador e
+  // vale para todas as abas: se outra aba entrar com outra conta (ou sair),
+  // esta tela recarrega em vez de misturar os dados das duas contas.
+  const loggedUserIdRef = useRef(null);
+  useEffect(() => {
+    const { data: sub } = supabase.auth.onAuthStateChange((_event, s) => {
+      const uid = s?.user?.id || null;
+      if (loggedUserIdRef.current && uid !== loggedUserIdRef.current) {
+        loggedUserIdRef.current = null;
+        window.location.reload();
+      }
+    });
+    return () => sub?.subscription?.unsubscribe?.();
+  }, []);
 
   // Não busca mais nada do banco aqui: a leitura agora exige login de
   // verdade (Supabase Auth), então os dados só são carregados depois que o
@@ -1621,12 +1635,15 @@ function rowToStockItem(r) {
       return;
     }
     const u = { username, ...finalUsers[username] };
+    const { data: sessNow } = await supabase.auth.getSession();
+    loggedUserIdRef.current = sessNow?.session?.user?.id || null;
     setSession(u);
     setSelectedClient(null);
     const { data: cartRow } = await withRetry(() => supabase.from("carts").select("items").eq("username", username).maybeSingle());
     setCart(cartRow?.items || []);
   }
   function handleLogout() {
+    loggedUserIdRef.current = null;
     supabase.auth.signOut();
     setSession(null); setScreen("catalog"); setCart([]); setCartOpen(false); setSelectedClient(null);
   }
@@ -1795,7 +1812,7 @@ function rowToStockItem(r) {
       ) : screen === "rep-clients" && session.role === "representante" ? (
         <RepClientsPanel clients={clients} setClients={persistClients} session={session} />
       ) : screen === "meus-pedidos" && isLojista ? (
-        <LojistaPedidos orders={orders} onReload={loadAppData} maxInstallments={settings.lojistaMaxInstallments ?? 3} />
+        <LojistaPedidos orders={orders.filter((o) => o.sellerUsername === session.username)} onReload={loadAppData} maxInstallments={settings.lojistaMaxInstallments ?? 3} whatsapp={settings.orderWhatsapp} />
       ) : screen === "rep-pedidos" && session.role === "representante" ? (
         <PedidosAdmin orders={orders} updateStatus={updateOrderStatus} scopeUsername={session.username} readOnly clients={clientsForCart} onCopyOrder={copyOrderToCart} />
       ) : (
@@ -3125,7 +3142,20 @@ function LojistaPaymentPanel({ order, maxInstallments = 3, onBack, onVerPedidos 
 }
 
 // "Meus pedidos" da lojista: só os pedidos dela (o banco já filtra).
-function LojistaPedidos({ orders, onReload, maxInstallments }) {
+// Como a lojista vê o status do pedido, com o motivo quando foi cancelado.
+function statusParaLojista(o) {
+  const ultimo = (o.statusLog || [])[(o.statusLog || []).length - 1] || {};
+  if (o.status === "Pagamento expirado") return { label: "Cancelado", motivo: "O pagamento não foi feito no prazo de reserva. As peças voltaram para o estoque — você pode montar o pedido de novo." };
+  if (o.status === "Pedido cancelado" && o.paymentStatus === "expired") return { label: "Cancelado", motivo: ultimo.by === "Sistema" ? "Pedido cancelado antes do pagamento (você desistiu ou houve falha ao gerar a cobrança)." : "Pedido cancelado antes do pagamento." };
+  if (o.status === "Pedido cancelado" && (o.paymentStatus === "paid" || o.paymentStatus === "paid_no_stock")) return { label: "Cancelado", motivo: "Pedido cancelado pela Mallô depois do pagamento. Vamos combinar a devolução do valor com você pelo WhatsApp." };
+  if (o.status === "Pedido cancelado") return { label: "Cancelado", motivo: "Pedido cancelado pela Mallô." };
+  if (o.status === "Pago sem estoque") return { label: "Pago — aguardando contato", motivo: "Recebemos o pagamento depois do prazo e faltaram peças. Vamos falar com você pelo WhatsApp para trocar as peças ou devolver o valor." };
+  if (o.status === "Aguardando pagamento") return { label: "Aguardando pagamento", motivo: "Suas peças estão separadas até o fim do prazo para pagar." };
+  if (o.status === "Pagamento confirmado") return { label: "Pago — em separação", motivo: "" };
+  return { label: o.status, motivo: "" };
+}
+
+function LojistaPedidos({ orders, onReload, maxInstallments, whatsapp }) {
   const [paying, setPaying] = useState(null);
   const lista = useMemo(() => (orders || []).slice().sort((a, b) => new Date(b.date) - new Date(a.date)), [orders]);
   useEffect(() => { onReload?.(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
@@ -3138,14 +3168,17 @@ function LojistaPedidos({ orders, onReload, maxInstallments }) {
         const total = o.paymentTotal ?? (o.items || []).reduce((a, it) => a + Number(it.price || 0) * it.qty, 0);
         const colors = ORDER_STATUS_COLORS[o.status] || { bg: TOKENS.ivorySoft, fg: TOKENS.graphite };
         const podePagar = o.paymentStatus === "pending" && new Date(o.paymentExpiresAt).getTime() > Date.now();
+        const st = statusParaLojista(o);
+        const waDigits = String(whatsapp || "").replace(/\D/g, "");
         return (
           <div key={o.id} style={{ background: "#fff", border: `1px solid ${TOKENS.line}`, borderRadius: 4, padding: 14, marginBottom: 10, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
             <div>
               <div style={{ fontSize: 13.5, fontWeight: 600, color: TOKENS.ink }}>{new Date(o.date).toLocaleString("pt-BR", { dateStyle: "short", timeStyle: "short" })} · R$ {formatBRL(Number(total) || 0)}</div>
               <div style={{ fontSize: 11.5, color: TOKENS.graphite, marginTop: 2 }}>{pecas} peça{pecas === 1 ? "" : "s"}{o.paymentCondition?.label ? ` · ${o.paymentCondition.label}` : ""}</div>
+              {st.motivo && <div style={{ fontSize: 11.5, color: st.label === "Cancelado" ? "#791F1F" : TOKENS.graphite, marginTop: 4, maxWidth: 440, lineHeight: 1.5 }}>{st.motivo}{st.motivo.includes("WhatsApp") && waDigits.length >= 10 && <> <a href={`https://wa.me/${waDigits}?text=${encodeURIComponent(`Oi! Sobre meu pedido de ${new Date(o.date).toLocaleDateString("pt-BR")} (R$ ${formatBRL(Number(total) || 0)}).`)}`} target="_blank" rel="noreferrer" style={{ color: "inherit", fontWeight: 600 }}>Falar no WhatsApp</a></>}</div>}
             </div>
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <span style={{ fontSize: 11.5, padding: "3px 9px", borderRadius: 3, background: colors.bg, color: colors.fg }}>{o.status}</span>
+              <span style={{ fontSize: 11.5, padding: "3px 9px", borderRadius: 3, background: colors.bg, color: colors.fg, whiteSpace: "nowrap" }}>{st.label}</span>
               {podePagar && <button onClick={() => setPaying(o)} style={btnPrimary}>Pagar agora</button>}
             </div>
           </div>
