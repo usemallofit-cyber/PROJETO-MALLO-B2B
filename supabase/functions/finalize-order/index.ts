@@ -39,6 +39,8 @@ Deno.serve(async (req: Request) => {
     // NOVO: lojista (venda direta) fecha pedido só pela tela de pagamento
     // (função lojista-checkout), que cobra antes de liberar a separação.
     if (profile.role === "client" && profile.access === "atacado") return json({ error: "Lojistas finalizam o pedido pela tela de pagamento." }, origin, 403);
+    // Autocadastro ainda em análise: não compra até ser aprovado.
+    if (profile.role === "client" && profile.access === "pendente") return json({ error: "Seu cadastro ainda está em análise." }, origin, 403);
 
     const body = await req.json();
     const { clientName, clientId, items, note, paymentCondition } = body;

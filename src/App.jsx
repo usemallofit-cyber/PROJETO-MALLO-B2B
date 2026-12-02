@@ -1763,13 +1763,15 @@ function rowToStockItem(r) {
     return <div style={{ background: TOKENS.ink, minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", color: TOKENS.sand, fontFamily: "system-ui" }}>Carregando catálogo…</div>;
   }
   if (!session) {
-    return <LoginScreen onLogin={handleLogin} />;
+    return <PublicArea onLogin={handleLogin} />;
   }
 
   const showPrice = session.role === "admin" || session.role === "admincentral" || session.role === "representante" || session.access === "atacado";
   const needsClientSelect = session.role === "admin" || session.role === "admincentral" || session.role === "representante";
   // Lojista com acesso de atacado = venda direta (paga online na hora).
   const isLojista = session.role === "client" && session.access === "atacado";
+  // Autocadastro ainda não aprovado: vê a vitrine sem preços e não compra.
+  const isPendente = session.role === "client" && session.access === "pendente";
   const myAccount = clientAccounts.find((a) => a.username === session.username);
   const lojistaMin = myAccount?.minOrder ?? settings.lojistaMinOrder ?? 500;
   const isStaff = session.role === "admin" || session.role === "admincentral";
@@ -1777,7 +1779,15 @@ function rowToStockItem(r) {
 
   return (
     <div style={{ minHeight: "100vh", background: TOKENS.ivory, fontFamily: "system-ui, -apple-system, sans-serif" }}>
-      <TopBar session={session} screen={screen} setScreen={setScreen} onLogout={handleLogout} cartCount={cart.reduce((a, c) => a + c.qty, 0)} onOpenCart={() => setCartOpen(true)} isLojista={isLojista} />
+      <TopBar session={session} screen={screen} setScreen={setScreen} onLogout={handleLogout} cartCount={cart.reduce((a, c) => a + c.qty, 0)} onOpenCart={() => setCartOpen(true)} isLojista={isLojista} isPendente={isPendente} />
+      {isPendente && (
+        <div style={{ background: "#FAEEDA", borderBottom: "1px solid #E8C58F", padding: "12px 20px", fontSize: 13, color: "#633806", display: "flex", alignItems: "center", justifyContent: "center", gap: 12, flexWrap: "wrap", textAlign: "center" }}>
+          <span><b>Seu cadastro está em análise.</b> Assim que aprovarmos, os preços de atacado aparecem aqui e você já pode comprar.</span>
+          {(settings.orderWhatsapp || "").replace(/\D/g, "").length >= 10 && (
+            <a href={`https://wa.me/${(settings.orderWhatsapp || "").replace(/\D/g, "")}?text=${encodeURIComponent("Oi! Fiz meu cadastro no catálogo de atacado e gostaria de agilizar a aprovação.")}`} target="_blank" rel="noreferrer" style={{ color: "#633806", fontWeight: 600 }}>Falar no WhatsApp</a>
+          )}
+        </div>
+      )}
       {screen === "admin" && (session.role === "admin" || session.role === "admincentral") ? (
         <AdminPanel users={users} setUsers={persistUsers} products={products} setProducts={persistProducts} banners={banners} setBanners={persistBanners} settings={settings} setSettings={persistSettings} clients={clients} setClients={persistClients} orders={orders} setOrders={persistOrders} updateStatus={updateOrderStatus} onCopyOrder={copyOrderToCart} stockItems={stockItems} setStockItems={persistStockItems} scanReceiveStock={scanReceiveStock} scanCollectOrder={scanCollectOrder} session={session} cutBatches={cutBatches} persistCutBatches={persistCutBatches} lancarCorte={lancarCorte} garantirProdutoVariante={garantirProdutoVariante} persistProducts={persistProducts} aprovarCorte={aprovarCorte} rejeitarCorte={rejeitarCorte} excluirCortes={excluirCortes} garantirCorNoCatalogo={garantirCorNoCatalogo} repSettings={repSettings} persistRepSettings={persistRepSettings} repGoals={repGoals} persistRepGoals={persistRepGoals} emitirNfe={emitirNfe} cancelarNfe={cancelarNfe} atualizarStatusNfe={atualizarStatusNfe} vincularClienteAoPedido={vincularClienteAoPedido} clientAccounts={clientAccounts} saveClientAccount={saveClientAccount} />
       ) : screen === "central" && session.role === "admincentral" ? (
@@ -1810,7 +1820,7 @@ function rowToStockItem(r) {
 }
 
 /* ---------------- LOGIN ---------------- */
-function LoginScreen({ onLogin }) {
+function LoginScreen({ onLogin, onBack, onCadastro }) {
   const [username, setUsername] = useState(() => localStorage.getItem("mallo_saved_user") || "");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
@@ -1856,14 +1866,22 @@ function LoginScreen({ onLogin }) {
     const key = username.trim().toLowerCase();
     if (!key || !password) { setError("Login ou senha inválidos."); return; }
     if (!captchaToken) { setError("Aguarde a verificação de segurança terminar e tente de novo."); return; }
-    const email = AUTH_EMAIL_OVERRIDES[key] || `${key}@mallo.internal`;
+    // Lojista do autocadastro entra com o próprio e-mail; equipe e
+    // representantes continuam entrando com o login (usuario@mallo.internal).
+    const email = key.includes("@") ? key : (AUTH_EMAIL_OVERRIDES[key] || `${key}@mallo.internal`);
     setLoading(true);
-    const { error: authError } = await supabase.auth.signInWithPassword({ email, password, options: { captchaToken } });
-    setLoading(false);
+    const { data: authData, error: authError } = await supabase.auth.signInWithPassword({ email, password, options: { captchaToken } });
     if (window.turnstile && widgetIdRef.current) window.turnstile.reset(widgetIdRef.current);
     setCaptchaToken("");
-    if (authError) { setError("Login ou senha inválidos."); return; }
-    setError(""); onLogin(key);
+    if (authError) { setLoading(false); setError("Login ou senha inválidos."); return; }
+    // Descobre o nome de usuário pelo perfil (necessário para quem entrou com e-mail)
+    let finalKey = key;
+    if (key.includes("@") && authData?.user?.id) {
+      const { data: prof } = await supabase.from("profiles").select("username").eq("id", authData.user.id).maybeSingle();
+      if (prof?.username) finalKey = prof.username;
+    }
+    setLoading(false);
+    setError(""); onLogin(finalKey);
   }
   function onKeyDown(e) { if (e.key === "Enter") submit(); }
 
@@ -1877,10 +1895,10 @@ function LoginScreen({ onLogin }) {
           <div style={{ width: 48, height: 1, background: TOKENS.sand, margin: "14px auto 0" }} />
         </div>
         <div style={{ background: TOKENS.inkSoft, border: `1px solid #35333a`, borderRadius: 4, padding: 28 }}>
-          <label style={{ display: "block", fontSize: 11, letterSpacing: 1.5, color: TOKENS.sand, textTransform: "uppercase", marginBottom: 6 }}>Login</label>
+          <label style={{ display: "block", fontSize: 11, letterSpacing: 1.5, color: TOKENS.sand, textTransform: "uppercase", marginBottom: 6 }}>Login ou e-mail</label>
           <div style={{ display: "flex", alignItems: "center", background: "#1F1E23", border: "1px solid #3A3843", borderRadius: 3, padding: "10px 12px", marginBottom: 16 }}>
             <User size={16} color={TOKENS.graphite} />
-            <input value={username} onChange={(e) => setUsername(e.target.value)} onKeyDown={onKeyDown} placeholder="seu.login" style={{ background: "transparent", border: "none", outline: "none", color: TOKENS.ivory, marginLeft: 10, width: "100%", fontSize: 14 }} />
+            <input value={username} onChange={(e) => setUsername(e.target.value)} onKeyDown={onKeyDown} placeholder="seu.login ou e-mail" style={{ background: "transparent", border: "none", outline: "none", color: TOKENS.ivory, marginLeft: 10, width: "100%", fontSize: 14 }} />
           </div>
           <label style={{ display: "block", fontSize: 11, letterSpacing: 1.5, color: TOKENS.sand, textTransform: "uppercase", marginBottom: 6 }}>Senha</label>
           <div style={{ display: "flex", alignItems: "center", background: "#1F1E23", border: "1px solid #3A3843", borderRadius: 3, padding: "10px 12px", marginBottom: 8 }}>
@@ -1896,15 +1914,329 @@ function LoginScreen({ onLogin }) {
           </div>
           <div style={{ fontSize: 10.5, color: TOKENS.graphite, marginTop: 10, lineHeight: 1.4 }}>Login com senha criptografada — "Salvar login" guarda só o usuário, nunca a senha.</div>
         </div>
-        <div style={{ textAlign: "center", color: TOKENS.graphite, fontSize: 11.5, marginTop: 16 }}>Acesso central, administrativo, de representantes e de clientes atacado — solicite ao seu representante.</div>
+        {onCadastro && (
+          <div style={{ textAlign: "center", color: TOKENS.sand, fontSize: 13, marginTop: 18 }}>
+            Ainda não tem cadastro de lojista? <button onClick={onCadastro} style={{ background: "none", border: "none", color: TOKENS.ivory, textDecoration: "underline", cursor: "pointer", fontSize: 13, padding: 0 }}>Cadastre sua loja</button>
+          </div>
+        )}
+        {onBack && (
+          <div style={{ textAlign: "center", marginTop: 12 }}>
+            <button onClick={onBack} style={{ background: "none", border: "none", color: TOKENS.graphite, cursor: "pointer", fontSize: 12, display: "inline-flex", alignItems: "center", gap: 4 }}><ChevronLeft size={13} /> Ver a vitrine</button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* ---------------- ÁREA ABERTA (SEM LOGIN): VITRINE + CADASTRO ---------------- */
+// Quem não está logado cai aqui: vê os modelos (sem preço), pode entrar ou
+// cadastrar a loja. Os links #entrar e #cadastro abrem direto cada tela —
+// bom para mandar no WhatsApp ou colocar no Instagram.
+function lerTelaPublica() {
+  const h = (window.location.hash || "").replace("#", "");
+  return h === "entrar" || h === "cadastro" ? h : "vitrine";
+}
+function PublicArea({ onLogin }) {
+  const [tela, setTela] = useState(lerTelaPublica);
+  const [dados, setDados] = useState(null);
+  const [erro, setErro] = useState("");
+  useEffect(() => {
+    const onHash = () => { setTela(lerTelaPublica()); window.scrollTo(0, 0); };
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
+  useEffect(() => {
+    let vivo = true;
+    supabase.rpc("public_catalog").then(({ data, error }) => {
+      if (!vivo) return;
+      if (error || !data) setErro("Não foi possível carregar a vitrine agora. Atualize a página.");
+      else setDados(data);
+    });
+    return () => { vivo = false; };
+  }, []);
+  const ir = (t) => { window.location.hash = t === "vitrine" ? "" : t; setTela(t); window.scrollTo(0, 0); };
+
+  if (tela === "entrar") return <LoginScreen onLogin={onLogin} onBack={() => ir("vitrine")} onCadastro={() => ir("cadastro")} />;
+  if (tela === "cadastro") return <SignupScreen whatsapp={dados?.whatsapp || ""} onEntrar={() => ir("entrar")} onBack={() => ir("vitrine")} />;
+  return <PublicCatalog dados={dados} erro={erro} onEntrar={() => ir("entrar")} onCadastro={() => ir("cadastro")} />;
+}
+
+function PublicHeader({ onEntrar, onCadastro }) {
+  return (
+    <div style={{ background: TOKENS.ink, color: TOKENS.ivory, padding: "14px 20px", display: "flex", alignItems: "center", justifyContent: "space-between", position: "sticky", top: 0, zIndex: 20, gap: 10, flexWrap: "wrap" }}>
+      <div style={{ fontFamily: "Georgia, serif", fontSize: 19, letterSpacing: 0.5 }}>Catálogo B2B</div>
+      <div style={{ display: "flex", gap: 8 }}>
+        {onEntrar && <button onClick={onEntrar} style={{ background: "transparent", color: TOKENS.ivory, border: `1px solid ${TOKENS.sand}`, borderRadius: 3, padding: "8px 14px", fontSize: 12.5, cursor: "pointer", display: "flex", alignItems: "center", gap: 6 }}><User size={14} /> Entrar</button>}
+        {onCadastro && <button onClick={onCadastro} style={{ background: TOKENS.wine, color: "#fff", border: "none", borderRadius: 3, padding: "8px 14px", fontSize: 12.5, cursor: "pointer" }}>Cadastre sua loja</button>}
+      </div>
+    </div>
+  );
+}
+
+function PublicCatalog({ dados, erro, onEntrar, onCadastro }) {
+  const grupos = useMemo(() => {
+    if (!dados) return [];
+    const ordem = Array.isArray(dados.categories) ? dados.categories : [];
+    const porCat = new Map();
+    (dados.products || []).forEach((p) => {
+      const c = p.category || "Outros";
+      if (!porCat.has(c)) porCat.set(c, []);
+      porCat.get(c).push(p);
+    });
+    const cats = [...porCat.keys()].sort((a, b) => {
+      const ia = ordem.indexOf(a), ib = ordem.indexOf(b);
+      return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib) || a.localeCompare(b);
+    });
+    return cats.map((c) => ({ categoria: c, produtos: porCat.get(c), aPartir: dados.fromPrices?.[c] }));
+  }, [dados]);
+  const linkStyle = { background: "none", border: "none", padding: 0, color: TOKENS.ink, textDecoration: "underline", cursor: "pointer", fontSize: 12 };
+
+  return (
+    <div style={{ minHeight: "100vh", background: TOKENS.ivory, fontFamily: "system-ui, -apple-system, sans-serif" }}>
+      <PublicHeader onEntrar={onEntrar} onCadastro={onCadastro} />
+      <div style={{ background: TOKENS.inkSoft, color: TOKENS.ivory, padding: "28px 20px", textAlign: "center" }}>
+        <div style={{ fontFamily: "Georgia, serif", fontSize: 13, letterSpacing: 3, color: TOKENS.sand, textTransform: "uppercase" }}>Atacado para lojistas e revendedoras</div>
+        <div style={{ fontFamily: "Georgia, serif", fontSize: 26, margin: "8px 0 10px" }}>Moda fitness direto da fábrica</div>
+        <div style={{ fontSize: 13.5, color: "#CFC8BB", maxWidth: 520, margin: "0 auto 16px", lineHeight: 1.6 }}>Conheça os modelos. Para ver os preços de atacado e comprar, cadastre sua loja — leva 2 minutos.</div>
+        <button onClick={onCadastro} style={{ ...btnPrimary, display: "inline-flex", padding: "11px 22px" }}>Quero ver os preços</button>
+      </div>
+
+      <div style={{ maxWidth: 1180, margin: "0 auto", padding: "20px 16px 40px" }}>
+        {erro && <div style={{ color: "#A5453F", fontSize: 13, textAlign: "center", padding: 30 }}>{erro}</div>}
+        {!dados && !erro && <div style={{ color: TOKENS.graphite, fontSize: 13, textAlign: "center", padding: 40 }}>Carregando modelos…</div>}
+        {grupos.map((g) => (
+          <div key={g.categoria} style={{ marginBottom: 30 }}>
+            <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 10, flexWrap: "wrap", borderLeft: `3px solid ${TOKENS.wine}`, paddingLeft: 10, marginBottom: 12 }}>
+              <div style={{ fontFamily: "Georgia, serif", fontSize: 19, color: TOKENS.ink, textTransform: "uppercase" }}>{g.categoria}</div>
+              {g.aPartir > 0 && <div style={{ fontSize: 13, color: TOKENS.wine }}>a partir de <b>R$ {formatBRL(Number(g.aPartir))}</b> no atacado</div>}
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(160px, 1fr))", gap: 12 }}>
+              {g.produtos.map((p) => <PublicProductCard key={p.id} p={p} linkStyle={linkStyle} onEntrar={onEntrar} onCadastro={onCadastro} />)}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function PublicProductCard({ p, linkStyle, onEntrar, onCadastro }) {
+  const variantes = p.variants || [];
+  const [vIdx, setVIdx] = useState(() => Math.max(0, variantes.findIndex((v) => v.image)));
+  const v = variantes[vIdx] || {};
+  return (
+    <div style={{ background: "#fff", border: `1px solid ${TOKENS.line}`, borderRadius: 4, overflow: "hidden", display: "flex", flexDirection: "column" }}>
+      <div style={{ aspectRatio: "3 / 4", background: TOKENS.ivorySoft, display: "flex", alignItems: "center", justifyContent: "center" }}>
+        {v.image ? <img src={v.image} alt={p.model} loading="lazy" style={{ width: "100%", height: "100%", objectFit: "cover" }} /> : <ImageIcon size={22} color={TOKENS.line} />}
+      </div>
+      <div style={{ padding: "10px 10px 12px", display: "flex", flexDirection: "column", gap: 6, flex: 1 }}>
+        <div style={{ fontSize: 13, fontWeight: 600, color: TOKENS.ink, lineHeight: 1.3 }}>{p.model}</div>
+        {variantes.length > 0 && (
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            {variantes.map((x, i) => (
+              <button key={x.id || i} onClick={() => setVIdx(i)} title={x.color || ""} style={{ width: 16, height: 16, borderRadius: "50%", background: x.hex || "#ccc", cursor: "pointer", padding: 0, border: i === vIdx ? `2px solid ${TOKENS.wine}` : `1px solid ${TOKENS.line}` }} />
+            ))}
+          </div>
+        )}
+        <div style={{ fontSize: 12, color: TOKENS.graphite, marginTop: "auto", lineHeight: 1.5 }}>
+          <button onClick={onEntrar} style={linkStyle}>Entre</button> ou <button onClick={onCadastro} style={linkStyle}>cadastre-se</button> para ver o preço
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// Validação de CPF/CNPJ no navegador (o servidor confere de novo)
+function cpfValidoFront(c) {
+  if (c.length !== 11 || /^(\d)\1+$/.test(c)) return false;
+  for (const t of [9, 10]) {
+    let s = 0;
+    for (let i = 0; i < t; i++) s += Number(c[i]) * (t + 1 - i);
+    if (((s * 10) % 11) % 10 !== Number(c[t])) return false;
+  }
+  return true;
+}
+function cnpjValidoFront(c) {
+  if (c.length !== 14 || /^(\d)\1+$/.test(c)) return false;
+  const calc = (n) => {
+    const pesos = n === 12 ? [5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2] : [6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2];
+    const r = pesos.reduce((a, p, i) => a + Number(c[i]) * p, 0) % 11;
+    return r < 2 ? 0 : 11 - r;
+  };
+  return calc(12) === Number(c[12]) && calc(13) === Number(c[13]);
+}
+
+function SignupScreen({ whatsapp, onEntrar, onBack }) {
+  const [f, setF] = useState({ tipo: "PJ", documento: "", razaoSocial: "", nomeLoja: "", nome: "", sobrenome: "", email: "", whatsapp: "", instagram: "",
+    cep: "", logradouro: "", numero: "", complemento: "", bairro: "", cidade: "", uf: "", senha: "", senha2: "", aceitaNovidades: true, aceiteDados: false, website: "" });
+  const [erro, setErro] = useState("");
+  const [enviando, setEnviando] = useState(false);
+  const [feito, setFeito] = useState(null);
+  const [showPass, setShowPass] = useState(false);
+  const [captchaToken, setCaptchaToken] = useState("");
+  const captchaRef = useRef(null);
+  const widgetIdRef = useRef(null);
+  const set = (k) => (e) => setF((x) => ({ ...x, [k]: e.target.type === "checkbox" ? e.target.checked : e.target.value }));
+
+  useEffect(() => {
+    let cancelled = false;
+    loadTurnstile().then((turnstile) => {
+      if (cancelled || !captchaRef.current || widgetIdRef.current) return;
+      widgetIdRef.current = turnstile.render(captchaRef.current, {
+        sitekey: TURNSTILE_SITE_KEY,
+        callback: (token) => setCaptchaToken(token),
+        "expired-callback": () => setCaptchaToken(""),
+        "error-callback": () => setCaptchaToken(""),
+      });
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, []);
+
+  // Preenche o endereço pelo CEP (ViaCEP)
+  async function buscarCep(valor) {
+    const cep = String(valor || "").replace(/\D/g, "");
+    if (cep.length !== 8) return;
+    try {
+      const r = await fetch(`https://viacep.com.br/ws/${cep}/json/`);
+      const d = await r.json();
+      if (!d?.erro) setF((x) => ({ ...x, logradouro: x.logradouro || d.logradouro || "", bairro: x.bairro || d.bairro || "", cidade: d.localidade || x.cidade, uf: d.uf || x.uf }));
+    } catch { /* sem CEP automático: a pessoa digita */ }
+  }
+
+  async function enviar() {
+    setErro("");
+    const doc = f.documento.replace(/\D/g, "");
+    if (f.tipo === "PJ" ? !cnpjValidoFront(doc) : !cpfValidoFront(doc)) { setErro(f.tipo === "PJ" ? "Confira o CNPJ." : "Confira o CPF."); return; }
+    if (f.senha.length < 8) { setErro("A senha precisa ter pelo menos 8 caracteres."); return; }
+    if (f.senha !== f.senha2) { setErro("As senhas não são iguais."); return; }
+    if (!f.aceiteDados) { setErro("Para continuar, marque que concorda com o uso dos dados para análise do cadastro."); return; }
+    setEnviando(true);
+    const { data, error } = await supabase.functions.invoke("lojista-signup", { body: { ...f, senha2: undefined, captchaToken } });
+    setEnviando(false);
+    if (window.turnstile && widgetIdRef.current) window.turnstile.reset(widgetIdRef.current);
+    setCaptchaToken("");
+    if (error) {
+      let body = null;
+      try { body = await error.context?.json?.(); } catch { body = null; }
+      setErro(body?.error || "Não foi possível concluir o cadastro agora. Tente de novo.");
+      return;
+    }
+    if (data?.error) { setErro(data.error); return; }
+    setFeito({ email: data?.email || f.email, loja: f.nomeLoja });
+  }
+
+  const waDigits = String(whatsapp || "").replace(/\D/g, "");
+  const box = { background: "#fff", border: `1px solid ${TOKENS.line}`, borderRadius: 4, padding: "18px 18px 20px", marginBottom: 14 };
+  const row = { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: "0 12px" };
+  const titulo = (t) => <div style={{ fontFamily: "Georgia, serif", fontSize: 16, color: TOKENS.ink, marginBottom: 4 }}>{t}</div>;
+
+  return (
+    <div style={{ minHeight: "100vh", background: TOKENS.ivory, fontFamily: "system-ui, -apple-system, sans-serif" }}>
+      <PublicHeader onEntrar={onEntrar} />
+      <div style={{ maxWidth: 640, margin: "0 auto", padding: "22px 16px 50px" }}>
+        <button onClick={onBack} style={{ ...btnGhostSmall, marginBottom: 14 }}><ChevronLeft size={13} /> Ver a vitrine</button>
+
+        {feito ? (
+          <div style={{ ...box, textAlign: "center", padding: 28 }}>
+            <div style={{ width: 54, height: 54, borderRadius: "50%", background: "#EAF3DE", display: "flex", alignItems: "center", justifyContent: "center", margin: "0 auto 14px" }}><Check size={28} color={TOKENS.ok} /></div>
+            <div style={{ fontFamily: "Georgia, serif", fontSize: 21, color: TOKENS.ink, marginBottom: 8 }}>Cadastro recebido!</div>
+            <div style={{ fontSize: 13.5, color: TOKENS.graphite, lineHeight: 1.6, marginBottom: 18 }}>
+              Vamos analisar os dados de <b>{feito.loja}</b> e liberar os preços de atacado — normalmente no mesmo dia útil.
+              Você já pode entrar com <b>{feito.email}</b> e a senha que criou.
+            </div>
+            <button onClick={onEntrar} style={{ ...btnPrimary, justifyContent: "center", width: "100%", marginBottom: 8 }}>Entrar</button>
+            {waDigits.length >= 10 && (
+              <a href={`https://wa.me/${waDigits}?text=${encodeURIComponent(`Oi! Acabei de cadastrar a loja ${feito.loja} no catálogo de atacado.`)}`} target="_blank" rel="noreferrer"
+                style={{ ...btnGhostSmall, justifyContent: "center", padding: "10px 0", textDecoration: "none" }}><MessageCircle size={14} /> Avisar no WhatsApp para agilizar</a>
+            )}
+          </div>
+        ) : (
+          <>
+            <div style={{ fontFamily: "Georgia, serif", fontSize: 24, color: TOKENS.ink, marginBottom: 4 }}>Cadastre sua loja</div>
+            <div style={{ fontSize: 13, color: TOKENS.graphite, marginBottom: 16, lineHeight: 1.5 }}>Depois da aprovação, você vê os preços de atacado e compra direto por aqui, com Pix ou cartão.</div>
+
+            <div style={box}>
+              {titulo("Sua loja")}
+              <FieldLabel>Tipo</FieldLabel>
+              <select value={f.tipo} onChange={set("tipo")} style={inputStyle}>
+                <option value="PJ">Pessoa jurídica (CNPJ)</option>
+                <option value="PF">Pessoa física — revendedora (CPF)</option>
+              </select>
+              <div style={row}>
+                <div><FieldLabel>{f.tipo === "PJ" ? "CNPJ" : "CPF"}</FieldLabel><input value={f.documento} onChange={set("documento")} inputMode="numeric" style={inputStyle} placeholder={f.tipo === "PJ" ? "00.000.000/0000-00" : "000.000.000-00"} /></div>
+                <div><FieldLabel>{f.tipo === "PJ" ? "Nome da loja" : "Nome da sua loja ou marca"}</FieldLabel><input value={f.nomeLoja} onChange={set("nomeLoja")} style={inputStyle} placeholder="Ex.: Studio Fit Moda" /></div>
+              </div>
+              {f.tipo === "PJ" && (<><FieldLabel>Razão social</FieldLabel><input value={f.razaoSocial} onChange={set("razaoSocial")} style={inputStyle} /></>)}
+              <FieldLabel>Instagram da loja (opcional)</FieldLabel><input value={f.instagram} onChange={set("instagram")} style={inputStyle} placeholder="@sualoja" />
+            </div>
+
+            <div style={box}>
+              {titulo("Responsável")}
+              <div style={row}>
+                <div><FieldLabel>Nome</FieldLabel><input value={f.nome} onChange={set("nome")} style={inputStyle} /></div>
+                <div><FieldLabel>Sobrenome</FieldLabel><input value={f.sobrenome} onChange={set("sobrenome")} style={inputStyle} /></div>
+              </div>
+              <div style={row}>
+                <div><FieldLabel>E-mail (será seu login)</FieldLabel><input type="email" value={f.email} onChange={set("email")} style={inputStyle} placeholder="voce@email.com" /></div>
+                <div><FieldLabel>WhatsApp com DDD</FieldLabel><input value={f.whatsapp} onChange={set("whatsapp")} inputMode="tel" style={inputStyle} placeholder="(00) 90000-0000" /></div>
+              </div>
+            </div>
+
+            <div style={box}>
+              {titulo("Endereço de entrega")}
+              <div style={row}>
+                <div><FieldLabel>CEP</FieldLabel><input value={f.cep} onChange={set("cep")} onBlur={(e) => buscarCep(e.target.value)} inputMode="numeric" style={inputStyle} placeholder="00000-000" /></div>
+                <div><FieldLabel>Cidade / UF</FieldLabel>
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <input value={f.cidade} onChange={set("cidade")} style={inputStyle} placeholder="Cidade" />
+                    <input value={f.uf} onChange={set("uf")} maxLength={2} style={{ ...inputStyle, width: 64, textTransform: "uppercase" }} placeholder="UF" />
+                  </div>
+                </div>
+              </div>
+              <FieldLabel>Rua</FieldLabel><input value={f.logradouro} onChange={set("logradouro")} style={inputStyle} />
+              <div style={row}>
+                <div><FieldLabel>Número</FieldLabel><input value={f.numero} onChange={set("numero")} style={inputStyle} /></div>
+                <div><FieldLabel>Complemento</FieldLabel><input value={f.complemento} onChange={set("complemento")} style={inputStyle} placeholder="Opcional" /></div>
+              </div>
+              <FieldLabel>Bairro</FieldLabel><input value={f.bairro} onChange={set("bairro")} style={inputStyle} />
+            </div>
+
+            <div style={box}>
+              {titulo("Seu acesso")}
+              <div style={row}>
+                <div><FieldLabel>Senha (mín. 8 caracteres)</FieldLabel><input type={showPass ? "text" : "password"} value={f.senha} onChange={set("senha")} style={inputStyle} autoComplete="new-password" /></div>
+                <div><FieldLabel>Confirmar senha</FieldLabel><input type={showPass ? "text" : "password"} value={f.senha2} onChange={set("senha2")} style={inputStyle} autoComplete="new-password" /></div>
+              </div>
+              <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: TOKENS.graphite, marginTop: 8, cursor: "pointer" }}><input type="checkbox" checked={showPass} onChange={(e) => setShowPass(e.target.checked)} /> Mostrar senha</label>
+              {/* campo-isca para robôs: fica escondido para pessoas */}
+              <input value={f.website} onChange={set("website")} tabIndex={-1} autoComplete="off" aria-hidden="true" style={{ position: "absolute", left: -9999, width: 1, height: 1, opacity: 0 }} />
+              <label style={{ display: "flex", alignItems: "flex-start", gap: 8, fontSize: 12.5, color: TOKENS.ink, marginTop: 14, cursor: "pointer", lineHeight: 1.5 }}>
+                <input type="checkbox" checked={f.aceiteDados} onChange={set("aceiteDados")} style={{ marginTop: 3 }} />
+                Concordo que a Mallô use estes dados para analisar meu cadastro e atender meus pedidos.
+              </label>
+              <label style={{ display: "flex", alignItems: "flex-start", gap: 8, fontSize: 12.5, color: TOKENS.ink, marginTop: 8, cursor: "pointer", lineHeight: 1.5 }}>
+                <input type="checkbox" checked={f.aceitaNovidades} onChange={set("aceitaNovidades")} style={{ marginTop: 3 }} />
+                Quero receber novidades e lançamentos no WhatsApp.
+              </label>
+            </div>
+
+            <div ref={captchaRef} style={{ display: "flex", justifyContent: "center", marginBottom: 12 }} />
+            {erro && <div style={{ fontSize: 12.5, color: "#A5453F", background: "#FBEAEA", border: "1px solid #E3B3B3", borderRadius: 3, padding: 10, marginBottom: 12 }}>{erro}</div>}
+            <button onClick={enviar} disabled={enviando} style={{ ...btnPrimary, width: "100%", justifyContent: "center", padding: "13px 0", fontSize: 14, opacity: enviando ? 0.7 : 1 }}>{enviando ? "Enviando..." : "Enviar cadastro"}</button>
+            <div style={{ textAlign: "center", fontSize: 12.5, color: TOKENS.graphite, marginTop: 14 }}>
+              Já tem cadastro? <button onClick={onEntrar} style={{ background: "none", border: "none", color: TOKENS.wine, textDecoration: "underline", cursor: "pointer", fontSize: 12.5, padding: 0 }}>Entrar</button>
+            </div>
+          </>
+        )}
       </div>
     </div>
   );
 }
 
 /* ---------------- TOP BAR ---------------- */
-function TopBar({ session, screen, setScreen, onLogout, cartCount, onOpenCart, isLojista }) {
-  const roleLabel = session.role === "admincentral" ? "Admin Central" : session.role === "admin" ? "Administrador" : session.role === "representante" ? "Representante" : session.access === "atacado" ? "Cliente · Atacado" : "Visualização · Fotos";
+function TopBar({ session, screen, setScreen, onLogout, cartCount, onOpenCart, isLojista, isPendente }) {
+  const roleLabel = session.role === "admincentral" ? "Admin Central" : session.role === "admin" ? "Administrador" : session.role === "representante" ? "Representante" : session.access === "atacado" ? "Cliente · Atacado" : session.access === "pendente" ? "Cadastro em análise" : "Visualização · Fotos";
   const isStaff = session.role === "admin" || session.role === "admincentral";
   return (
     <div style={{ background: TOKENS.ink, color: TOKENS.ivory, padding: "14px 24px", display: "flex", alignItems: "center", justifyContent: "space-between", position: "sticky", top: 0, zIndex: 20, flexWrap: "wrap", gap: 10 }}>
@@ -1935,7 +2267,7 @@ function TopBar({ session, screen, setScreen, onLogout, cartCount, onOpenCart, i
             <button onClick={() => setScreen("meus-pedidos")} style={{ padding: "6px 14px", fontSize: 12.5, borderRadius: 2, border: "none", cursor: "pointer", background: screen === "meus-pedidos" ? TOKENS.wine : "transparent", color: TOKENS.ivory, display: "flex", alignItems: "center", gap: 5 }}><Archive size={12} /> Meus pedidos</button>
           </div>
         )}
-        {screen === "catalog" && (
+        {screen === "catalog" && !isPendente && (
           <button onClick={onOpenCart} style={{ position: "relative", background: "none", border: "none", color: TOKENS.ivory, cursor: "pointer", display: "flex" }}>
             <ShoppingCart size={19} />
             {cartCount > 0 && <span style={{ position: "absolute", top: -8, right: -9, background: TOKENS.wine, color: "#fff", borderRadius: "50%", fontSize: 10, width: 16, height: 16, display: "flex", alignItems: "center", justifyContent: "center" }}>{cartCount}</span>}
@@ -5989,7 +6321,19 @@ function ClientesAdmin({ users, setUsers, role, title, clients = [], clientAccou
   }
   function copy(text, key) { navigator.clipboard?.writeText(text); setCopiedKey(key); setTimeout(() => setCopiedKey(""), 1200); }
 
-  const entries = Object.entries(users).filter(([, u]) => u.role === role);
+  // Autocadastros em análise aparecem primeiro
+  const entries = Object.entries(users).filter(([, u]) => u.role === role)
+    .sort(([, a], [, b]) => (a.access === "pendente" ? 0 : 1) - (b.access === "pendente" ? 0 : 1));
+  const pendentes = entries.filter(([, u]) => u.access === "pendente").length;
+  async function decidirCadastro(username, action) {
+    if (action === "reject" && !confirm(`Recusar o cadastro de "${users[username]?.name || username}"? O acesso será apagado.`)) return;
+    setRevokingId(username);
+    const res = await chamarFuncao("lojista-approval", { action, username });
+    setRevokingId("");
+    if (res?.error) { alert(res.error); return; }
+    if (action === "approve") setUsers({ ...users, [username]: { ...users[username], access: "atacado" } });
+    else { const n = { ...users }; delete n[username]; setUsers(n); }
+  }
   const nameLabel = role === "representante" ? "Nome do representante" : role === "admin" ? "Nome do funcionário" : "Nome do cliente";
 
   return (
@@ -6038,7 +6382,7 @@ function ClientesAdmin({ users, setUsers, role, title, clients = [], clientAccou
       </div>
 
       <div>
-        <div style={{ fontSize: 13, color: TOKENS.graphite, marginBottom: 10 }}>{entries.length} login(s) ativo(s)</div>
+        <div style={{ fontSize: 13, color: TOKENS.graphite, marginBottom: 10 }}>{entries.length} login(s) ativo(s){pendentes > 0 && <b style={{ color: "#633806" }}> · {pendentes} cadastro(s) aguardando aprovação</b>}</div>
         <div style={{ background: "#fff", border: `1px solid ${TOKENS.line}`, borderRadius: 4, overflow: "hidden" }}>
           {entries.length === 0 && <div style={{ padding: 20, color: TOKENS.graphite, fontSize: 13 }}>Nenhum login gerado ainda.</div>}
           {entries.map(([username, u]) => (
@@ -6047,11 +6391,17 @@ function ClientesAdmin({ users, setUsers, role, title, clients = [], clientAccou
                 <div>
                   <div style={{ fontSize: 13.5, fontWeight: 600, color: TOKENS.ink }}>{u.name}</div>
                   <div style={{ fontSize: 11.5, color: TOKENS.graphite }}>
-                    login: {username}{role === "client" ? ` · ${u.access === "atacado" ? "vê preços" : "somente fotos"}` : ""}
+                    login: {username}{role === "client" ? ` · ${u.access === "atacado" ? "vê preços" : u.access === "pendente" ? "autocadastro em análise" : "somente fotos"}` : ""}
                     {role === "admin" && (u.permissions ? ` · ${u.permissions.length} de ${PERMISSION_AREAS.length} áreas` : " · acesso total")}
                   </div>
                 </div>
-                <div style={{ display: "flex", gap: 8 }}>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                  {role === "client" && u.access === "pendente" && (
+                    <>
+                      <button onClick={() => decidirCadastro(username, "approve")} disabled={revokingId === username} style={{ ...btnPrimary, background: TOKENS.ok }}><Check size={13} /> Aprovar</button>
+                      <button onClick={() => decidirCadastro(username, "reject")} disabled={revokingId === username} style={{ ...btnGhostSmall, color: "#A5453F" }}><X size={13} /> Recusar</button>
+                    </>
+                  )}
                   {role === "client" && u.access === "atacado" && saveClientAccount && <button onClick={() => setEditingVenda(editingVenda === username ? null : username)} style={btnGhostSmall}><ShoppingCart size={13} /> Venda direta</button>}
                   {role === "admin" && <button onClick={() => setEditingPerms(editingPerms === username ? null : username)} style={btnGhostSmall}><ShieldCheck size={13} /> Permissões</button>}
                   <button onClick={() => resetPassword(username)} disabled={revokingId === username} style={btnGhostSmall}><Lock size={13} /> Redefinir senha</button>
@@ -6059,12 +6409,12 @@ function ClientesAdmin({ users, setUsers, role, title, clients = [], clientAccou
                 </div>
               </div>
               {editingPerms === username && <EditPermissoesInline current={u.permissions || ALL_PERMISSION_IDS} onSave={(perms) => savePermissions(username, perms)} onCancel={() => setEditingPerms(null)} />}
-              {role === "client" && u.access === "atacado" && (() => {
+              {role === "client" && (u.access === "atacado" || u.access === "pendente") && (() => {
                 const acct = clientAccounts.find((a) => a.username === username);
                 const cli = acct?.clientId ? clients.find((c) => c.id === acct.clientId) : null;
                 return (
                   <div style={{ fontSize: 11.5, marginTop: 4, color: cli ? TOKENS.graphite : "#A5453F" }}>
-                    {cli ? `Cadastro: ${cli.buyerName || cli.razaoSocial}` : "Sem cadastro de cliente ligado — ainda não consegue pagar online"}
+                    {cli ? `Cadastro: ${cli.buyerName || cli.razaoSocial}${u.access === "pendente" ? ` · ${cli.cnpj ? "CNPJ " + cli.cnpj : cli.cpf ? "CPF " + cli.cpf : ""}${cli.cidade ? ` · ${cli.cidade}/${cli.uf}` : ""}${cli.whatsapp ? ` · WhatsApp ${cli.whatsapp}` : ""}${cli.instagram ? ` · @${String(cli.instagram).replace(/^@/, "")}` : ""}` : ""}` : "Sem cadastro de cliente ligado — ainda não consegue pagar online"}
                     {acct?.minOrder !== null && acct?.minOrder !== undefined ? ` · mínimo especial R$ ${formatBRL(Number(acct.minOrder))}` : ""}
                   </div>
                 );
