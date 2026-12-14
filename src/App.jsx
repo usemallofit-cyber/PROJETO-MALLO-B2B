@@ -1,10 +1,11 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { supabase } from "./supabaseClient";
+import CRMPanel from "./CRM";
 import {
   Lock, User, Upload, Plus, Trash2, Pencil, LogOut, Image as ImageIcon, Copy, Check,
   Package, Users, GalleryHorizontal, ChevronLeft, ChevronRight, X, ShieldCheck, Eye,
   ShoppingCart, Minus, Mail, MessageCircle, Printer, Settings as SettingsIcon, Download,
-  Building2, UserCheck, TrendingUp, PieChart, Archive, BarChart3, Crown, UserCog, ListOrdered, ScanBarcode, Scissors, ChevronDown, Search, ChevronUp, Star, FileText
+  Building2, UserCheck, TrendingUp, PieChart, Archive, BarChart3, Crown, UserCog, ListOrdered, ScanBarcode, Scissors, ChevronDown, Search, ChevronUp, Star, FileText, Target
 } from "lucide-react";
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid } from "recharts";
 
@@ -38,6 +39,7 @@ const PERMISSION_AREAS = [
   { id: "relatorios-corte", label: "Relatórios Estoque e Corte" },
   { id: "catalogo-modelos", label: "Catálogo de Modelos" },
   { id: "pedidos", label: "Pedidos" },
+  { id: "crm", label: "CRM (Funil de vendas)" },
   { id: "clientes", label: "Clientes (Cadastro)" },
   { id: "login-clientes", label: "Login de Clientes" },
   { id: "representantes", label: "Login de Representantes" },
@@ -1811,6 +1813,10 @@ function rowToStockItem(r) {
         <AdminCentralPanel users={users} setUsers={persistUsers} products={products} setProducts={persistProducts} orders={orders} updateStatus={updateOrderStatus} clients={clients} onCopyOrder={copyOrderToCart} emitirNfe={emitirNfe} cancelarNfe={cancelarNfe} atualizarStatusNfe={atualizarStatusNfe} vincularClienteAoPedido={vincularClienteAoPedido} />
       ) : screen === "rep-clients" && session.role === "representante" ? (
         <RepClientsPanel clients={clients} setClients={persistClients} session={session} />
+      ) : screen === "rep-crm" && session.role === "representante" ? (
+        <div style={{ maxWidth: 1180, margin: "0 auto", padding: "28px 24px 80px" }}>
+          <CRMPanel session={session} users={users} clients={clientsForCart} orders={orders} />
+        </div>
       ) : screen === "meus-pedidos" && isLojista ? (
         <LojistaPedidos orders={orders.filter((o) => o.sellerUsername === session.username)} onReload={loadAppData} maxInstallments={settings.lojistaMaxInstallments ?? 3} whatsapp={settings.orderWhatsapp} />
       ) : screen === "rep-pedidos" && session.role === "representante" ? (
@@ -2337,6 +2343,7 @@ function TopBar({ session, screen, setScreen, onLogout, cartCount, onOpenCart, i
             <button onClick={() => setScreen("catalog")} style={{ padding: "6px 14px", fontSize: 12.5, borderRadius: 2, border: "none", cursor: "pointer", background: screen === "catalog" ? TOKENS.wine : "transparent", color: TOKENS.ivory }}>Vitrine</button>
             <button onClick={() => setScreen("rep-clients")} style={{ padding: "6px 14px", fontSize: 12.5, borderRadius: 2, border: "none", cursor: "pointer", background: screen === "rep-clients" ? TOKENS.wine : "transparent", color: TOKENS.ivory, display: "flex", alignItems: "center", gap: 5 }}><Building2 size={12} /> Clientes</button>
             <button onClick={() => setScreen("rep-pedidos")} style={{ padding: "6px 14px", fontSize: 12.5, borderRadius: 2, border: "none", cursor: "pointer", background: screen === "rep-pedidos" ? TOKENS.wine : "transparent", color: TOKENS.ivory, display: "flex", alignItems: "center", gap: 5 }}><Archive size={12} /> Pedidos</button>
+            <button onClick={() => setScreen("rep-crm")} style={{ padding: "6px 14px", fontSize: 12.5, borderRadius: 2, border: "none", cursor: "pointer", background: screen === "rep-crm" ? TOKENS.wine : "transparent", color: TOKENS.ivory, display: "flex", alignItems: "center", gap: 5 }}><Target size={12} /> CRM</button>
           </div>
         )}
         {isLojista && (
@@ -3238,6 +3245,7 @@ function AdminPanel({ users, setUsers, products, setProducts, banners, setBanner
     { id: "relatorios-corte", label: "Relatórios Estoque e Corte", icon: BarChart3 },
     { id: "catalogo-modelos", label: "Catálogo de Modelos", icon: Crown },
     { id: "pedidos", label: "Pedidos", icon: Archive },
+    { id: "crm", label: "CRM", icon: Target },
     { id: "representantes-painel", label: "Representantes", icon: TrendingUp },
     { id: "clientes", label: "Clientes (Cadastro)", icon: Building2 },
     { id: "login-clientes", label: "Login de Clientes", icon: Users },
@@ -3268,6 +3276,7 @@ function AdminPanel({ users, setUsers, products, setProducts, banners, setBanner
       {tab === "relatorios-corte" && <RelatoriosCorteAdmin cutBatches={cutBatches} products={products} orders={orders} stockItems={stockItems} />}
       {tab === "catalogo-modelos" && <CatalogoModelosAdmin settings={settings} setSettings={setSettings} products={products} setProducts={setProducts} cutBatches={cutBatches} persistCutBatches={persistCutBatches} stockItems={stockItems} setStockItems={setStockItems} />}
       {tab === "pedidos" && <PedidosAdmin orders={orders} updateStatus={updateStatus} clients={clients} onCopyOrder={onCopyOrder} settings={settings} products={products} emitirNfe={emitirNfe} cancelarNfe={cancelarNfe} atualizarStatusNfe={atualizarStatusNfe} vincularClienteAoPedido={vincularClienteAoPedido} />}
+      {tab === "crm" && <CRMPanel session={session} users={users} clients={clients} orders={orders} />}
       {tab === "representantes-painel" &&<RepresentantesAdmin users={users} orders={orders} setOrders={setOrders} repSettings={repSettings} persistRepSettings={persistRepSettings} repGoals={repGoals} persistRepGoals={persistRepGoals} />}
       {tab === "clientes" && <ClientRegistryAdmin clients={clients} setClients={setClients} users={users} repFilterEnabled />}
       {tab === "login-clientes" && <ClientesAdmin users={users} setUsers={setUsers} role="client" title="Login de Clientes" clients={clients} clientAccounts={clientAccounts} saveClientAccount={saveClientAccount} />}
