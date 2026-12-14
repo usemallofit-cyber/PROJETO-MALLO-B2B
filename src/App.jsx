@@ -1,11 +1,12 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { supabase } from "./supabaseClient";
 import CRMPanel from "./CRM";
+import { CashbackPanel, CuponsPanel } from "./Varejo";
 import {
   Lock, User, Upload, Plus, Trash2, Pencil, LogOut, Image as ImageIcon, Copy, Check,
   Package, Users, GalleryHorizontal, ChevronLeft, ChevronRight, X, ShieldCheck, Eye,
   ShoppingCart, Minus, Mail, MessageCircle, Printer, Settings as SettingsIcon, Download,
-  Building2, UserCheck, TrendingUp, PieChart, Archive, BarChart3, Crown, UserCog, ListOrdered, ScanBarcode, Scissors, ChevronDown, Search, ChevronUp, Star, FileText, Target
+  Building2, UserCheck, TrendingUp, PieChart, Archive, BarChart3, Crown, UserCog, ListOrdered, ScanBarcode, Scissors, ChevronDown, Search, ChevronUp, Star, FileText, Target, Gift, Ticket
 } from "lucide-react";
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid } from "recharts";
 
@@ -40,6 +41,8 @@ const PERMISSION_AREAS = [
   { id: "catalogo-modelos", label: "Catálogo de Modelos" },
   { id: "pedidos", label: "Pedidos" },
   { id: "crm", label: "CRM (Funil de vendas)" },
+  { id: "cashback", label: "Cashback (Varejo)" },
+  { id: "cupons", label: "Cupons" },
   { id: "clientes", label: "Clientes (Cadastro)" },
   { id: "login-clientes", label: "Login de Clientes" },
   { id: "representantes", label: "Login de Representantes" },
@@ -3246,6 +3249,8 @@ function AdminPanel({ users, setUsers, products, setProducts, banners, setBanner
     { id: "catalogo-modelos", label: "Catálogo de Modelos", icon: Crown },
     { id: "pedidos", label: "Pedidos", icon: Archive },
     { id: "crm", label: "CRM", icon: Target },
+    { id: "cashback", label: "Cashback", icon: Gift },
+    { id: "cupons", label: "Cupons", icon: Ticket },
     { id: "representantes-painel", label: "Representantes", icon: TrendingUp },
     { id: "clientes", label: "Clientes (Cadastro)", icon: Building2 },
     { id: "login-clientes", label: "Login de Clientes", icon: Users },
@@ -3277,6 +3282,8 @@ function AdminPanel({ users, setUsers, products, setProducts, banners, setBanner
       {tab === "catalogo-modelos" && <CatalogoModelosAdmin settings={settings} setSettings={setSettings} products={products} setProducts={setProducts} cutBatches={cutBatches} persistCutBatches={persistCutBatches} stockItems={stockItems} setStockItems={setStockItems} />}
       {tab === "pedidos" && <PedidosAdmin orders={orders} updateStatus={updateStatus} clients={clients} onCopyOrder={onCopyOrder} settings={settings} products={products} emitirNfe={emitirNfe} cancelarNfe={cancelarNfe} atualizarStatusNfe={atualizarStatusNfe} vincularClienteAoPedido={vincularClienteAoPedido} />}
       {tab === "crm" && <CRMPanel session={session} users={users} clients={clients} orders={orders} />}
+      {tab === "cashback" && <CashbackPanel session={session} />}
+      {tab === "cupons" && <CuponsPanel session={session} />}
       {tab === "representantes-painel" &&<RepresentantesAdmin users={users} orders={orders} setOrders={setOrders} repSettings={repSettings} persistRepSettings={persistRepSettings} repGoals={repGoals} persistRepGoals={persistRepGoals} />}
       {tab === "clientes" && <ClientRegistryAdmin clients={clients} setClients={setClients} users={users} repFilterEnabled />}
       {tab === "login-clientes" && <ClientesAdmin users={users} setUsers={setUsers} role="client" title="Login de Clientes" clients={clients} clientAccounts={clientAccounts} saveClientAccount={saveClientAccount} />}
